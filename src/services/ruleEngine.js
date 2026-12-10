@@ -29,7 +29,7 @@ function evaluateBusinessRules(rules, invoiceData, items) {
 
     switch (rule.rule_type) {
       case 'cfop_allowed': {
-        const allowed = normalizeCodeList(cfg.codes);
+        const allowed = normalizeCodeList(cfg.codes).map(cleanDigits).filter(Boolean);
         if (allowed.length === 0) break;
         for (const it of items) {
           const cfop = cleanDigits(it.cfop);
@@ -96,10 +96,10 @@ function evaluateBusinessRules(rules, invoiceData, items) {
       }
 
       case 'cst_csosn_allowed': {
-        const allowed = normalizeCodeList(cfg.codes);
+        const allowed = normalizeCodeList(cfg.codes).map(cleanDigits).filter(Boolean);
         if (allowed.length === 0) break;
         for (const it of items) {
-          const cst = String(it.cst_csosn || '').trim().toUpperCase();
+          const cst = cleanDigits(it.cst_csosn);
           if (!allowed.includes(cst)) {
             divergences.push({
               rule_id: rule.id,

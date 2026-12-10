@@ -114,20 +114,30 @@ function num(val, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function extractTaxValue(impostoNode, groupCandidates, field) {
-  if (!impostoNode || typeof impostoNode !== 'object') return 0;
+function extractTaxField(impostoNode, groupCandidates, field) {
+  if (!impostoNode || typeof impostoNode !== 'object') return '';
   for (const grp of groupCandidates) {
     const container = impostoNode[grp];
     if (!container || typeof container !== 'object') continue;
-    if (container[field] !== undefined) return num(container[field]);
+    if (container[field] !== undefined) return container[field];
     for (const subKey of Object.keys(container)) {
       const sub = container[subKey];
-      if (sub && typeof sub === 'object' && sub[field] !== undefined) {
-        return num(sub[field]);
+      if (sub && typeof sub === 'object') {
+        if (sub[field] !== undefined) return sub[field];
+        for (const deepKey of Object.keys(sub)) {
+          const deep = sub[deepKey];
+          if (deep && typeof deep === 'object' && deep[field] !== undefined) {
+            return deep[field];
+          }
+        }
       }
     }
   }
-  return 0;
+  return '';
+}
+
+function extractTaxValue(impostoNode, groupCandidates, field) {
+  return num(extractTaxField(impostoNode, groupCandidates, field), 0);
 }
 
 function extractCstCsosn(impostoNode) {
@@ -140,6 +150,21 @@ function extractCstCsosn(impostoNode) {
     }
   }
   return '';
+}
+
+function formatAddr(ender = {}) {
+  return {
+    logradouro: String(ender.xLgr || ''),
+    numero: String(ender.nro || ''),
+    complemento: String(ender.xCpl || ''),
+    bairro: String(ender.xBairro || ''),
+    codigo_municipio: String(ender.cMun || ''),
+    municipio: String(ender.xMun || ''),
+    uf: String(ender.UF || ''),
+    cep: String(ender.CEP || ''),
+    pais: String(ender.xPais || ''),
+    fone: String(ender.fone || ''),
+  };
 }
 
 function parseNFeXml(xmlText) {
@@ -170,6 +195,11 @@ function parseNFeXml(xmlText) {
   const emit = inf.emit || {};
   const dest = inf.dest || {};
   const total = (inf.total && inf.total.ICMSTot) || {};
+  const ibscbsTot = (inf.total && inf.total.IBSCBSTot) || {};
+  const isTot = (inf.total && inf.total.ISTot) || {};
+  const cobr = inf.cobr || {};
+  const transp = inf.transp || {};
+  const infAdic = inf.infAdic || {};
   const prot = (nfeProc.protNFe && nfeProc.protNFe.infProt) || {};
 
   const rawId = inf['@Id'] || '';
@@ -185,12 +215,26 @@ function parseNFeXml(xmlText) {
   const items = detList.map((det, idx) => {
     const prod = det.prod || {};
     const imp = det.imposto || {};
+    const ibscbs = imp.IBSCBS || {};
+    const gIbscbs = ibscbs.gIBSCBS || {};
+    const gIbsUf = gIbscbs.gIBSUF || {};
+    const gIbsMun = gIbscbs.gIBSMun || {};
+    const gCbs = gIbscbs.gCBS || {};
+    const isNode = imp.IS || {};
+
+    const vIbsUf = num(gIbsUf.vIBSUF);
+    const vIbsMun = num(gIbsMun.vIBSMun);
+    const vIbs = num(gIbscbs.vIBS, vIbsUf + vIbsMun);
+    const vCbs = num(gCbs.vCBS);
+    const vIs = num(isNode.vIS);
+
     return {
       item_number: Number(det['@nItem'] || idx + 1),
       product_code: String(prod.cProd || ''),
       ean_gtin: String(prod.cEAN || prod.cEANTrib || 'SEM GTIN').trim(),
       description: String(prod.xProd || 'Item sem descrição'),
       ncm: cleanDigits(prod.NCM),
+      cest: cleanDigits(prod.CEST),
       cfop: cleanDigits(prod.CFOP),
       cst_csosn: extractCstCsosn(imp),
       unit: String(prod.uCom || 'UN'),
@@ -198,13 +242,114 @@ function parseNFeXml(xmlText) {
       unit_value: num(prod.vUnCom),
       total_value: num(prod.vProd),
       discount_value: num(prod.vDesc),
+      freight_value: num(prod.vFrete),
+      insurance_value: num(prod.vSeg),
+      other_value: num(prod.vOutro),
+      order_number: String(prod.xPed || ''),
+      order_item: String(prod.nItemPed || ''),
+      inf_ad_prod: String(det.infAdProd || ''),
+      v_tot_trib: num(imp.vTotTrib),
+      icms_bc: extractTaxValue(imp, ['ICMS'], 'vBC'),
+      icms_rate: extractTaxValue(imp, ['ICMS'], 'pICMS'),
       icms_value: extractTaxValue(imp, ['ICMS'], 'vICMS'),
+      icms_st_bc: extractTaxValue(imp, ['ICMS'], 'vBCST'),
+      icms_st_rate: extractTaxValue(imp, ['ICMS'], 'pICMSST'),
       icms_st_value: extractTaxValue(imp, ['ICMS'], 'vICMSST'),
+      ipi_cst: String(extractTaxField(imp, ['IPI'], 'CST') || ''),
+      ipi_bc: extractTaxValue(imp, ['IPI'], 'vBC'),
+      ipi_rate: extractTaxValue(imp, ['IPI'], 'pIPI'),
       ipi_value: extractTaxValue(imp, ['IPI'], 'vIPI'),
+      pis_cst: String(extractTaxField(imp, ['PIS'], 'CST') || ''),
+      pis_bc: extractTaxValue(imp, ['PIS'], 'vBC'),
+      pis_rate: extractTaxValue(imp, ['PIS'], 'pPIS'),
       pis_value: extractTaxValue(imp, ['PIS'], 'vPIS'),
+      cofins_cst: String(extractTaxField(imp, ['COFINS'], 'CST') || ''),
+      cofins_bc: extractTaxValue(imp, ['COFINS'], 'vBC'),
+      cofins_rate: extractTaxValue(imp, ['COFINS'], 'pCOFINS'),
       cofins_value: extractTaxValue(imp, ['COFINS'], 'vCOFINS'),
+      ibscbs_cst: String(ibscbs.CST || ''),
+      c_class_trib: String(ibscbs.cClassTrib || ''),
+      ibscbs_bc: num(gIbscbs.vBC),
+      ibs_uf_rate: num(gIbsUf.pIBSUF),
+      ibs_uf_value: vIbsUf,
+      ibs_mun_rate: num(gIbsMun.pIBSMun),
+      ibs_mun_value: vIbsMun,
+      ibs_value: vIbs,
+      cbs_rate: num(gCbs.pCBS),
+      cbs_value: vCbs,
+      is_cst: String(isNode.CSTIS || ''),
+      is_c_class_trib: String(isNode.cClassTribIS || ''),
+      is_value: vIs,
     };
   });
+
+  const sumItemIbsUf = items.reduce((a, it) => a + it.ibs_uf_value, 0);
+  const sumItemIbsMun = items.reduce((a, it) => a + it.ibs_mun_value, 0);
+  const sumItemCbs = items.reduce((a, it) => a + it.cbs_value, 0);
+  const sumItemIs = items.reduce((a, it) => a + it.is_value, 0);
+
+  const gIbsTot = ibscbsTot.gIBS || {};
+  const gIbsUfTot = gIbsTot.gIBSUF || {};
+  const gIbsMunTot = gIbsTot.gIBSMun || {};
+  const gCbsTot = ibscbsTot.gCBS || {};
+
+  const totalIbsUf = num(gIbsUfTot.vIBSUF, sumItemIbsUf);
+  const totalIbsMun = num(gIbsMunTot.vIBSMun, sumItemIbsMun);
+  const totalIbs = num(gIbsTot.vIBS, totalIbsUf + totalIbsMun);
+  const totalCbs = num(gCbsTot.vCBS, sumItemCbs);
+  const totalIs = num(isTot.vIS ?? (ibscbsTot.ISTot && ibscbsTot.ISTot.vIS), sumItemIs);
+
+  const duplicates = asArray(cobr.dup).map((d) => ({
+    numero: String(d.nDup || ''),
+    vencimento: String(d.dVenc || ''),
+    valor: num(d.vDup),
+  }));
+
+  const billing = {
+    fatura: cobr.fat
+      ? {
+          numero: String(cobr.fat.nFat || ''),
+          valor_original: num(cobr.fat.vOrig),
+          valor_desconto: num(cobr.fat.vDesc),
+          valor_liquido: num(cobr.fat.vLiq),
+        }
+      : null,
+    duplicatas: duplicates,
+    pagamentos: asArray(inf.pag && inf.pag.detPag).map((p) => ({
+      indicador: String(p.indPag || ''),
+      meio: String(p.tPag || ''),
+      valor: num(p.vPag),
+    })),
+  };
+
+  const transport = {
+    mod_frete: String(transp.modFrete ?? ''),
+    transportadora: transp.transporta
+      ? {
+          cnpj_cpf: cleanDigits(transp.transporta.CNPJ || transp.transporta.CPF),
+          nome: String(transp.transporta.xNome || ''),
+          ie: String(transp.transporta.IE || ''),
+          endereco: String(transp.transporta.xEnder || ''),
+          municipio: String(transp.transporta.xMun || ''),
+          uf: String(transp.transporta.UF || ''),
+        }
+      : null,
+    veiculo: transp.veicTransp
+      ? {
+          placa: String(transp.veicTransp.placa || ''),
+          uf: String(transp.veicTransp.UF || ''),
+          rntc: String(transp.veicTransp.RNTC || ''),
+        }
+      : null,
+    volumes: asArray(transp.vol).map((v) => ({
+      quantidade: num(v.qVol),
+      especie: String(v.esp || ''),
+      marca: String(v.marca || ''),
+      numeracao: String(v.nVol || ''),
+      peso_liquido: num(v.pesoL),
+      peso_bruto: num(v.pesoB),
+    })),
+  };
 
   return {
     kind: 'procNFe',
@@ -212,26 +357,59 @@ function parseNFeXml(xmlText) {
     nfe_number: String(ide.nNF || accessKey.slice(25, 34)),
     series: String(ide.serie || '1'),
     model: String(ide.mod || '55'),
+    tp_nf: String(ide.tpNF ?? '1'),
     issued_at: ide.dhEmi || ide.dEmi || new Date().toISOString(),
+    exit_at: ide.dhSaiEnt || ide.dSaiEnt || '',
     nature_op: String(ide.natOp || 'Venda de Mercadoria'),
     dest_cnpj: destCnpj,
     dest_name: String(dest.xNome || ''),
+    dest_ie: String(dest.IE || ''),
     dest_uf: String((dest.enderDest && dest.enderDest.UF) || ''),
+    dest_address: formatAddr(dest.enderDest),
     supplier_cnpj: supplierCnpj,
     supplier_name: String(emit.xNome || emit.xFant || 'Fornecedor Não Informado'),
+    supplier_fantasy: String(emit.xFant || ''),
     supplier_ie: String(emit.IE || ''),
+    supplier_im: String(emit.IM || ''),
+    supplier_crt: String(emit.CRT || ''),
     supplier_uf: String((emit.enderEmit && emit.enderEmit.UF) || ''),
+    supplier_address: formatAddr(emit.enderEmit),
     protocol: String(prot.nProt || ''),
+    protocol_date: String(prot.dhRecbto || ''),
+    protocol_status: String(prot.cStat || ''),
+    protocol_reason: String(prot.xMotivo || ''),
     totals: {
+      total_bc_icms: num(total.vBC),
+      total_icms: num(total.vICMS),
+      total_icms_deson: num(total.vICMSDeson),
+      total_fcp: num(total.vFCP),
+      total_bc_icms_st: num(total.vBCST),
+      total_icms_st: num(total.vST),
       total_products: num(total.vProd),
       total_freight: num(total.vFrete),
+      total_insurance: num(total.vSeg),
       total_discount: num(total.vDesc),
-      total_icms: num(total.vICMS),
-      total_icms_st: num(total.vST),
+      total_ii: num(total.vII),
       total_ipi: num(total.vIPI),
       total_pis: num(total.vPIS),
       total_cofins: num(total.vCOFINS),
+      total_other: num(total.vOutro),
+      total_trib: num(total.vTotTrib),
+      total_icms_uf_dest: num(total.vICMSUFDest),
+      total_icms_uf_remet: num(total.vICMSUFRemet),
+      total_bc_ibscbs: num(ibscbsTot.vBCIBSCBS),
+      total_ibs_uf: totalIbsUf,
+      total_ibs_mun: totalIbsMun,
+      total_ibs: totalIbs,
+      total_cbs: totalCbs,
+      total_is: totalIs,
       total_value: num(total.vNF),
+    },
+    billing,
+    transport,
+    additional_info: {
+      inf_cpl: String(infAdic.infCpl || ''),
+      inf_ad_fisco: String(infAdic.infAdFisco || ''),
     },
     items,
     raw_xml: xmlText,

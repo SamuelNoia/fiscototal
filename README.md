@@ -1,6 +1,10 @@
-# FiscoTotal
+<p align="left">
+  <img src="public/logo.svg" width="56" alt="FiscoTotal Logo" />
+</p>
 
-Plataforma corporativa de captura automática de NF-e emitidas contra seus CNPJs (estilo **Qive**), motor configurável de regras de negócio fiscais, **Kanban contábil de divergências**, painel de operação interna da empresa, histórico imutável de alterações (antes x depois), rankings gerenciais e integração com ERP via XML, PDF (DANFE) e Webhook.
+# FiscoTotal (v1.1.0)
+
+Plataforma corporativa de captura automática de NF-e emitidas contra seus CNPJs (estilo **Qive**), motor configurável de regras de negócio fiscais, **Kanban contábil de divergências**, painel de operação interna da empresa, histórico imutável de alterações (antes x depois), rankings gerenciais e integração com ERP via XML, PDF (DANFE completo com Reforma Tributária IBS/CBS/IS) e Webhook.
 
 ---
 
@@ -8,7 +12,7 @@ Plataforma corporativa de captura automática de NF-e emitidas contra seus CNPJs
 
 ```mermaid
 flowchart LR
-  S["SEFAZ NFeDistribuicaoDFe / XML / Simulador"] --> I["Captura no FiscoTotal"]
+  S["SEFAZ NFeDistribuicaoDFe (Auto 2h) / Upload XML"] --> I["Captura no FiscoTotal"]
   I --> R["Motor de Regras de Negócio (por CNPJ)"]
   R -->|Regra Violada| K["Kanban Contador: Divergência"]
   K -.-> U1["Painel Empresa: Em Análise no Fiscal (XML/PDF bloqueados)"]
@@ -107,4 +111,4 @@ Na primeira inicialização com banco vazio, o FiscoTotal cria automaticamente u
 | `DATABASE_URL` | String de conexão PostgreSQL | `postgres://fiscototal:fiscototal_secret@postgres:5432/fiscototal` |
 | `SESSION_SECRET` | Segredo HMAC-SHA256 dos tokens de sessão | *(alterar em produção)* |
 | `CERT_ENCRYPTION_KEY` | Chave AES-256-GCM para certificados A1 `.pfx` | *(alterar em produção)* |
-| `SEFAZ_AUTO_SYNC_MINUTES` | Intervalo de busca automática na SEFAZ (0 desativa) | `0` |
+| `SEFAZ_AUTO_SYNC_MINUTES` | Intervalo de busca automática na SEFAZ para todas as empresas (0 desativa) | `120` |

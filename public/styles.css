@@ -59,18 +59,18 @@ body {
 }
 .brand-lockup h1 { margin: 0; font-size: 22px; }
 .brand-lockup p { margin: 2px 0 0; color: var(--text-muted); font-size: 13px; }
-.brand-icon {
-  width: 42px;
-  height: 42px;
+.brand-logo {
+  width: 44px;
+  height: 44px;
   border-radius: 10px;
-  background: linear-gradient(135deg, #2563eb, #0ea5e9);
-  color: #fff;
-  font-weight: 800;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 16px;
   flex-shrink: 0;
+  display: block;
+}
+.brand-version {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--primary);
+  margin-top: 1px;
 }
 .demo-box {
   margin-top: 22px;
@@ -303,9 +303,24 @@ tr:hover td { background: #f8fafc; }
 .alert-success { background: var(--success-bg); color: #065f46; border: 1px solid #a7f3d0; }
 
 /* Kanban */
+.kanban-filters {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: flex-end;
+}
+.kanban-filters .field-search { flex: 1 1 240px; }
+.kanban-filters .field-dt { flex: 0 1 200px; }
+.kanban-filters-actions { display: flex; gap: 8px; align-items: center; }
+
 .kanban-board {
   display: grid;
-  grid-template-columns: repeat(4, minmax(240px, 1fr));
+  grid-template-columns: repeat(4, minmax(215px, 1fr));
   gap: 14px;
   align-items: start;
   overflow-x: auto;
@@ -389,12 +404,34 @@ tr:hover td { background: #f8fafc; }
   background: #fff;
   border-radius: 12px;
   width: 100%;
-  max-width: 980px;
-  max-height: 90vh;
+  max-width: min(96vw, 980px);
+  max-height: 92vh;
   display: flex;
   flex-direction: column;
   box-shadow: 0 25px 60px rgba(0, 0, 0, 0.35);
 }
+.modal-card.modal-wide {
+  width: 96vw;
+  max-width: 1520px;
+  max-height: 94vh;
+}
+.tax-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 185px;
+}
+.tax-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 0;
+  border-bottom: 1px dashed #cbd5e1;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+.tax-row:last-child { border-bottom: none; }
+.tax-lbl { color: var(--text-muted); font-weight: 600; }
 .modal-header {
   padding: 16px 20px;
   border-bottom: 1px solid var(--border);

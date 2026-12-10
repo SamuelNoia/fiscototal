@@ -37,7 +37,7 @@ services:
       PGDATABASE: ${PGDATABASE:-fiscototal}
       SESSION_SECRET: ${SESSION_SECRET:-fiscototal_dev_session_secret_change_in_prod_2026}
       CERT_ENCRYPTION_KEY: ${CERT_ENCRYPTION_KEY:-fiscototal_32byte_aes_key_prod_26}
-      SEFAZ_AUTO_SYNC_MINUTES: ${SEFAZ_AUTO_SYNC_MINUTES:-0}
+      SEFAZ_AUTO_SYNC_MINUTES: ${SEFAZ_AUTO_SYNC_MINUTES:-120}
     ports:
       - "${PORT:-3000}:3000"
 

@@ -96,6 +96,16 @@ test('Rule engine detects divergences and approves clean invoices', () => {
   );
   assert.equal(bad.hasDivergence, true);
   assert.equal(bad.blockingCount, 3);
+
+  const sanitizedMatch = evaluateBusinessRules(
+    [
+      { id: 4, name: 'NCM Autorizado', rule_type: 'ncm_allowed', config: { codes: ['8517.62.34'] }, severity: 'divergence', active: true },
+      { id: 5, name: 'CST Permitido', rule_type: 'cst_csosn_allowed', config: { codes: ['0-0', '6.0'] }, severity: 'divergence', active: true },
+    ],
+    { total_value: 500, supplier_cnpj: '11222333000181' },
+    [{ item_number: 1, description: 'Switch', cfop: '5.102', ncm: '8517.62.34', cst_csosn: '6-0', ean_gtin: '7891234567895', total_value: 500 }]
+  );
+  assert.equal(sanitizedMatch.hasDivergence, false);
 });
 
 test('Pure JS PDF 1.4 DANFE generator produces valid PDF bytes', () => {
@@ -141,4 +151,49 @@ test('Pure JS PDF 1.4 DANFE generator produces valid PDF bytes', () => {
   assert.equal(text.startsWith('%PDF-1.4'), true);
   assert.equal(text.includes('%%EOF'), true);
   assert.equal(text.includes('DANFE'), true);
+});
+
+test('Extended NF-e XML extracts IBS/CBS/cClassTrib, billing duplicates, and freight/volumes', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+  <nfeProc versao="4.00"><NFe><infNFe Id="NFe35261200469860000179550010003020781760373241" versao="4.00">
+    <ide><natOp>VENDA PROD.ESTABELEC.</natOp><mod>55</mod><serie>1</serie><nNF>302078</nNF><dhEmi>2026-12-09T13:25:48-03:00</dhEmi><tpNF>1</tpNF></ide>
+    <emit><CNPJ>00469860000179</CNPJ><xNome>LAMESA CABOS ELETRICOS LTDA</xNome><enderEmit><xLgr>RUA LAMESA</xLgr><nro>414</nro><xBairro>JD SAO MARCOS</xBairro><xMun>S J BOA VISTA</xMun><UF>SP</UF><CEP>13876023</CEP></enderEmit><IE>639056856111</IE><CRT>3</CRT></emit>
+    <dest><CNPJ>25163870000102</CNPJ><xNome>SEGTEC SERVICOS E TECNOLOGIA LTDA</xNome><enderDest><xLgr>AV DR ALFREDO AMANCIO</xLgr><nro>0</nro><xBairro>CIDADE JARDIM</xBairro><xMun>PARAUAPEBAS</xMun><UF>PA</UF><CEP>68515000</CEP></enderDest><IE>155310208</IE></dest>
+    <det nItem="1">
+      <prod><cProd>0145</cProd><cEAN>7891234567895</cEAN><xProd>CABO FLEXIVEL</xProd><NCM>85444900</NCM><CFOP>6101</CFOP><uCom>MT</uCom><qCom>500</qCom><vUnCom>9.2179</vUnCom><vProd>4608.95</vProd></prod>
+      <imposto>
+        <ICMS><ICMS00><orig>0</orig><CST>00</CST><vBC>4608.95</vBC><pICMS>7.00</pICMS><vICMS>322.63</vICMS></ICMS00></ICMS>
+        <PIS><PISAliq><CST>01</CST><vBC>4608.95</vBC><pPIS>1.65</pPIS><vPIS>76.05</vPIS></PISAliq></PIS>
+        <COFINS><COFINSAliq><CST>01</CST><vBC>4608.95</vBC><pCOFINS>7.60</pCOFINS><vCOFINS>350.28</vCOFINS></COFINSAliq></COFINS>
+        <IBSCBS><CST>000</CST><cClassTrib>000001</cClassTrib><gIBSCBS><vBC>3889.84</vBC><gIBSUF><pIBSUF>0.10</pIBSUF><vIBSUF>3.89</vIBSUF></gIBSUF><gIBSMun><pIBSMun>0.00</pIBSMun><vIBSMun>0.00</vIBSMun></gIBSMun><gCBS><pCBS>0.90</pCBS><vCBS>35.01</vCBS></gCBS></gIBSCBS></IBSCBS>
+      </imposto>
+    </det>
+    <total>
+      <ICMSTot><vBC>4608.95</vBC><vICMS>322.63</vICMS><vProd>4608.95</vProd><vFrete>0.00</vFrete><vDesc>0.00</vDesc><vPIS>76.05</vPIS><vCOFINS>350.28</vCOFINS><vNF>4608.95</vNF></ICMSTot>
+      <IBSCBSTot><vBCIBSCBS>3889.84</vBCIBSCBS><gIBS><vIBS>3.89</vIBS><gIBSUF><vIBSUF>3.89</vIBSUF></gIBSUF><gIBSMun><vIBSMun>0.00</vIBSMun></gIBSMun></gIBS><gCBS><vCBS>35.01</vCBS></gCBS></IBSCBSTot>
+    </total>
+    <transp><modFrete>0</modFrete><transporta><CPF>27339286861</CPF><xNome>FERNANDO CARVALHO</xNome><xMun>SAO JOAO DA BOA VISTA</xMun><UF>SP</UF></transporta><vol><qVol>10</qVol><esp>VOLUMES</esp><pesoL>1846.410</pesoL><pesoB>2056.410</pesoB></vol></transp>
+    <cobr><fat><nFat>302078</nFat><vOrig>4608.95</vOrig><vDesc>0.00</vDesc><vLiq>4608.95</vLiq></fat><dup><nDup>001</nDup><dVenc>2027-01-06</dVenc><vDup>2304.48</vDup></dup><dup><nDup>002</nDup><dVenc>2027-01-13</dVenc><vDup>2304.47</vDup></dup></cobr>
+    <infAdic><infCpl>DOCUMENTO EMITIDO POR ME OU EPP</infCpl></infAdic>
+  </infNFe></NFe></nfeProc>`;
+
+  const p = parseNFeXml(xml);
+  assert.equal(p.totals.total_ibs_uf, 3.89);
+  assert.equal(p.totals.total_cbs, 35.01);
+  assert.equal(p.items[0].c_class_trib, '000001');
+  assert.equal(p.billing.duplicatas.length, 2);
+  assert.equal(p.transport.mod_frete, '0');
+  assert.equal(p.transport.volumes[0].peso_bruto, 2056.41);
+  assert.equal(p.additional_info.inf_cpl, 'DOCUMENTO EMITIDO POR ME OU EPP');
+
+  const pdf = generateDanfePdf({
+    invoice: { ...p, status: 'pronta_entrada', total_products: p.totals.total_products, total_value: p.totals.total_value },
+    company: { razao_social: 'SEGTEC', cnpj: '25163870000102', uf: 'PA', ie: '155310208' },
+    items: p.items,
+    xmlDetails: p,
+  });
+  const pdfText = pdf.toString('latin1');
+  assert.equal(pdfText.includes('FATURA / DUPLICATA'), true);
+  assert.equal(pdfText.includes('REFORMA TRIBUT'), true);
+  assert.equal(pdfText.includes('cClassTrib 000001'), true);
 });

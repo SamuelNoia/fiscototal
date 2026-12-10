@@ -5,6 +5,7 @@ const zlib = require('zlib');
 const crypto = require('crypto');
 const { query } = require('../db/pool');
 const { decryptBuffer, cleanDigits } = require('../utils/crypto');
+const { parsePfxBuffer, getSefazCaList } = require('../utils/pfxHelper');
 const { parseXml, parseNFeXml, buildSimulatedNFeXml } = require('../utils/xmlParser');
 const { ingestParsedNFe } = require('./invoiceService');
 
@@ -17,28 +18,43 @@ const UF_CODE_MAP = {
 
 function buildDistDFeSoap({ cUFAutor, tpAmb, cnpj, ultNSU }) {
   const paddedNsu = String(ultNSU || '0').replace(/\D/g, '').padStart(15, '0');
-  return `<?xml version="1.0" encoding="utf-8"?>
-<soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-                 xmlns:xsd="http://www.w3.org/2001/XMLSchema"
-                 xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
-  <soap12:Body>
-    <nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">
-      <nfeDadosMsg>
-        <distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01">
-          <tpAmb>${tpAmb}</tpAmb>
-          <cUFAutor>${cUFAutor}</cUFAutor>
-          <CNPJ>${cleanDigits(cnpj)}</CNPJ>
-          <distNSU>
-            <ultNSU>${paddedNsu}</ultNSU>
-          </distNSU>
-        </distDFeInt>
-      </nfeDadosMsg>
-    </nfeDistDFeInteresse>
-  </soap12:Body>
-</soap12:Envelope>`;
+  return (
+    '<?xml version="1.0" encoding="utf-8"?>' +
+    '<soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">' +
+    '<soap12:Body>' +
+    '<nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">' +
+    '<nfeDadosMsg>' +
+    `<distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01"><tpAmb>${tpAmb}</tpAmb><cUFAutor>${cUFAutor}</cUFAutor><CNPJ>${cleanDigits(cnpj)}</CNPJ><distNSU><ultNSU>${paddedNsu}</ultNSU></distNSU></distDFeInt>` +
+    '</nfeDadosMsg>' +
+    '</nfeDistDFeInteresse>' +
+    '</soap12:Body>' +
+    '</soap12:Envelope>'
+  );
 }
 
-function sendSoapRequest({ host, path, soapBody, pfxBuffer, passphrase }) {
+function buildConsChNFeSoap({ cUFAutor, tpAmb, cnpj, accessKey }) {
+  return (
+    '<?xml version="1.0" encoding="utf-8"?>' +
+    '<soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">' +
+    '<soap12:Body>' +
+    '<nfeDistDFeInteresse xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe">' +
+    '<nfeDadosMsg>' +
+    `<distDFeInt xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.01"><tpAmb>${tpAmb}</tpAmb><cUFAutor>${cUFAutor}</cUFAutor><CNPJ>${cleanDigits(cnpj)}</CNPJ><consChNFe><chNFe>${cleanDigits(accessKey)}</chNFe></consChNFe></distDFeInt>` +
+    '</nfeDadosMsg>' +
+    '</nfeDistDFeInteresse>' +
+    '</soap12:Body>' +
+    '</soap12:Envelope>'
+  );
+}
+
+async function sendSoapRequest({ host, path, soapBody, pfxBuffer, passphrase }) {
+  const parsedCert = parsePfxBuffer(pfxBuffer, passphrase);
+  const caList = await getSefazCaList(host);
+
+  const tlsOpts = parsedCert.fallbackPfx
+    ? { pfx: pfxBuffer, passphrase }
+    : { cert: parsedCert.certPem, key: parsedCert.keyPem };
+
   return new Promise((resolve, reject) => {
     const req = https.request(
       {
@@ -46,12 +62,12 @@ function sendSoapRequest({ host, path, soapBody, pfxBuffer, passphrase }) {
         port: 443,
         path,
         method: 'POST',
-        pfx: pfxBuffer,
-        passphrase,
+        ...tlsOpts,
+        ca: caList,
         rejectUnauthorized: true,
-        timeout: 20000,
+        timeout: 25000,
         headers: {
-          'Content-Type': 'application/soap+xml; charset=utf-8',
+          'Content-Type': 'application/soap+xml; charset=utf-8; action="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse"',
           'Content-Length': Buffer.byteLength(soapBody, 'utf8'),
         },
       },
@@ -102,52 +118,60 @@ async function syncCompanyWithSefaz({ company, actor }) {
     : 'hom1.nfe.fazenda.gov.br';
   const path = '/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx';
 
-  const soapBody = buildDistDFeSoap({
-    cUFAutor,
-    tpAmb,
-    cnpj: company.cnpj,
-    ultNSU: nsuStart,
-  });
-
   try {
-    const response = await sendSoapRequest({ host, path, soapBody, pfxBuffer, passphrase });
-    const parsed = parseXml(response.body);
-    const env = parsed.Envelope || parsed;
-    const body = env.Body || env;
-    const resp = body.nfeDistDFeInteresseResponse || body;
-    const result = resp.nfeDistDFeInteresseResult || resp;
-    const ret = result.retDistDFeInt;
+    let currentNsu = nsuStart;
+    let ultNSU = nsuStart;
+    let maxNSU = nsuStart;
+    let cStat = '';
+    let xMotivo = '';
+    let totalDocsFound = 0;
+    let totalImported = 0;
+    let batches = 0;
+    const maxBatches = 20;
 
-    if (!ret) {
-      throw new Error(`Resposta inesperada da SEFAZ (HTTP ${response.statusCode}).`);
-    }
+    while (batches < maxBatches) {
+      batches += 1;
+      const soapBody = buildDistDFeSoap({
+        cUFAutor,
+        tpAmb,
+        cnpj: company.cnpj,
+        ultNSU: currentNsu,
+      });
 
-    const cStat = String(ret.cStat || '');
-    const xMotivo = String(ret.xMotivo || '');
-    const ultNSU = String(ret.ultNSU || nsuStart).padStart(15, '0');
-    const maxNSU = String(ret.maxNSU || ultNSU).padStart(15, '0');
+      const response = await sendSoapRequest({ host, path, soapBody, pfxBuffer, passphrase });
+      const parsed = parseXml(response.body);
+      const env = parsed.Envelope || parsed;
+      const body = env.Body || env;
+      const resp = body.nfeDistDFeInteresseResponse || body;
+      const result = resp.nfeDistDFeInteresseResult || resp;
+      const ret = result.retDistDFeInt;
 
-    let docsFound = 0;
-    let importedCount = 0;
+      if (!ret) {
+        throw new Error(`Resposta inesperada da SEFAZ (HTTP ${response.statusCode}).`);
+      }
 
-    if (ret.loteDistDFeInt && ret.loteDistDFeInt.docZip) {
-      const docZips = Array.isArray(ret.loteDistDFeInt.docZip)
-        ? ret.loteDistDFeInt.docZip
-        : [ret.loteDistDFeInt.docZip];
+      cStat = String(ret.cStat || '');
+      xMotivo = String(ret.xMotivo || '');
+      ultNSU = String(ret.ultNSU || currentNsu).padStart(15, '0');
+      maxNSU = String(ret.maxNSU || ultNSU).padStart(15, '0');
 
-      docsFound = docZips.length;
+      if (ret.loteDistDFeInt && ret.loteDistDFeInt.docZip) {
+        const docZips = Array.isArray(ret.loteDistDFeInt.docZip)
+          ? ret.loteDistDFeInt.docZip
+          : [ret.loteDistDFeInt.docZip];
 
-      for (const dz of docZips) {
-        const schema = String(dz['@schema'] || '');
-        const docNsu = String(dz['@NSU'] || ultNSU);
-        const b64 = typeof dz === 'string' ? dz : dz['#text'];
-        if (!b64) continue;
+        totalDocsFound += docZips.length;
 
-        const xmlStr = zlib.gunzipSync(Buffer.from(b64, 'base64')).toString('utf8');
-        if (schema.startsWith('procNFe') || schema.startsWith('resNFe')) {
-          try {
-            const parsedNFe = parseNFeXml(xmlStr);
-            if (parsedNFe.kind === 'procNFe') {
+        for (const dz of docZips) {
+          const schema = String(dz['@schema'] || '');
+          const docNsu = String(dz['@NSU'] || ultNSU);
+          const b64 = typeof dz === 'string' ? dz : dz['#text'];
+          if (!b64) continue;
+
+          const xmlStr = zlib.gunzipSync(Buffer.from(b64, 'base64')).toString('utf8');
+          if (schema.startsWith('procNFe') || schema.startsWith('resNFe')) {
+            try {
+              const parsedNFe = parseNFeXml(xmlStr);
               const res = await ingestParsedNFe({
                 company,
                 parsedNFe,
@@ -155,27 +179,38 @@ async function syncCompanyWithSefaz({ company, actor }) {
                 nsu: docNsu,
                 actor,
               });
-              if (res.created) importedCount += 1;
+              if (res.created || res.upgraded) totalImported += 1;
+            } catch (err) {
+              console.warn('[SEFAZ] Skipping docZip NSU', docNsu, err.message);
             }
-          } catch (err) {
-            console.warn('[SEFAZ] Skipping docZip NSU', docNsu, err.message);
           }
         }
       }
+
+      await query(
+        `UPDATE companies SET last_nsu = $1, max_nsu = $2, last_sync_at = NOW(), updated_at = NOW() WHERE id = $3`,
+        [ultNSU, maxNSU, company.id]
+      );
+
+      if (cStat !== '138' || BigInt(ultNSU) >= BigInt(maxNSU) || ultNSU === currentNsu) {
+        break;
+      }
+      currentNsu = ultNSU;
     }
 
-    await query(
-      `UPDATE companies SET last_nsu = $1, max_nsu = $2, last_sync_at = NOW(), updated_at = NOW() WHERE id = $3`,
-      [ultNSU, maxNSU, company.id]
-    );
-
     const status = ['137', '138'].includes(cStat) ? 'success' : 'sefaz_notice';
-    const message = `SEFAZ cStat ${cStat}: ${xMotivo}. Documentos: ${docsFound}, NF-es importadas: ${importedCount}.`;
+    let extraHint = '';
+    if (cStat === '656') {
+      extraHint = ' (Consumo Indevido: aguarde 1 hora para consultar novamente quando ultNSU == maxNSU).';
+    } else if (cStat === '137' && company.sefaz_env === 'homologacao') {
+      extraHint = ' (Atenção: empresa está em Homologação; para buscar notas reais emitidas por fornecedores, clique em Editar e altere o Ambiente SEFAZ para Produção).';
+    }
+    const message = `SEFAZ (${company.sefaz_env}) cStat ${cStat}: ${xMotivo}${extraHint} Lotes: ${batches}, Documentos: ${totalDocsFound}, NF-es importadas/atualizadas: ${totalImported}.`;
 
     await query(
       `INSERT INTO sefaz_sync_logs (company_id, triggered_by, status, nsu_start, nsu_end, docs_found, invoices_imported, message)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [company.id, actor ? actor.id : null, status, nsuStart, ultNSU, docsFound, importedCount, message]
+      [company.id, actor ? actor.id : null, status, nsuStart, ultNSU, totalDocsFound, totalImported, message]
     );
 
     return {
@@ -184,8 +219,9 @@ async function syncCompanyWithSefaz({ company, actor }) {
       xMotivo,
       ultNSU,
       maxNSU,
-      docsFound,
-      importedCount,
+      docsFound: totalDocsFound,
+      importedCount: totalImported,
+      batches,
       message,
     };
   } catch (err) {
@@ -356,8 +392,92 @@ async function simulateCompanyInvoices({ company, mode = 'mixed', actor }) {
   return created;
 }
 
+async function fetchInvoiceByAccessKey({ company, accessKey, actor }) {
+  const cleanKey = cleanDigits(accessKey);
+  if (cleanKey.length !== 44) {
+    throw Object.assign(new Error('Chave de acesso deve conter exatamente 44 dígitos.'), { statusCode: 400 });
+  }
+  if (!company.cert_pfx_enc || !company.cert_password_enc) {
+    return {
+      ok: false,
+      message: 'Certificado Digital A1 (.pfx) não configurado para esta empresa.',
+    };
+  }
+
+  const pfxBuffer = decryptBuffer(company.cert_pfx_enc);
+  const passphrase = decryptBuffer(company.cert_password_enc).toString('utf8');
+  const tpAmb = company.sefaz_env === 'producao' ? '1' : '2';
+  const cUFAutor = UF_CODE_MAP[(company.uf || 'SP').toUpperCase()] || '35';
+  const host = company.sefaz_env === 'producao'
+    ? 'www1.nfe.fazenda.gov.br'
+    : 'hom1.nfe.fazenda.gov.br';
+  const path = '/NFeDistribuicaoDFe/NFeDistribuicaoDFe.asmx';
+
+  const soapBody = buildConsChNFeSoap({ cUFAutor, tpAmb, cnpj: company.cnpj, accessKey: cleanKey });
+  const response = await sendSoapRequest({ host, path, soapBody, pfxBuffer, passphrase });
+  const parsed = parseXml(response.body);
+  const env = parsed.Envelope || parsed;
+  const body = env.Body || env;
+  const resp = body.nfeDistDFeInteresseResponse || body;
+  const result = resp.nfeDistDFeInteresseResult || resp;
+  const ret = result.retDistDFeInt;
+
+  if (!ret) {
+    throw new Error(`Resposta inesperada da SEFAZ (HTTP ${response.statusCode}).`);
+  }
+
+  const cStat = String(ret.cStat || '');
+  const xMotivo = String(ret.xMotivo || '');
+  let importedCount = 0;
+  let docsFound = 0;
+
+  if (ret.loteDistDFeInt && ret.loteDistDFeInt.docZip) {
+    const docZips = Array.isArray(ret.loteDistDFeInt.docZip)
+      ? ret.loteDistDFeInt.docZip
+      : [ret.loteDistDFeInt.docZip];
+    docsFound = docZips.length;
+
+    for (const dz of docZips) {
+      const schema = String(dz['@schema'] || '');
+      const docNsu = String(dz['@NSU'] || '');
+      const b64 = typeof dz === 'string' ? dz : dz['#text'];
+      if (!b64) continue;
+      const xmlStr = zlib.gunzipSync(Buffer.from(b64, 'base64')).toString('utf8');
+      if (schema.startsWith('procNFe') || schema.startsWith('resNFe')) {
+        const parsedNFe = parseNFeXml(xmlStr);
+        const res = await ingestParsedNFe({
+          company,
+          parsedNFe,
+          source: 'sefaz',
+          nsu: docNsu || null,
+          actor,
+        });
+        if (res.created || res.upgraded) importedCount += 1;
+      }
+    }
+  }
+
+  const message = `Consulta por Chave SEFAZ cStat ${cStat}: ${xMotivo}. Documentos: ${docsFound}, NF-es importadas: ${importedCount}.`;
+  await query(
+    `INSERT INTO sefaz_sync_logs (company_id, triggered_by, status, nsu_start, nsu_end, docs_found, invoices_imported, message)
+     VALUES ($1, $2, $3, $4, $4, $5, $6, $7)`,
+    [
+      company.id,
+      actor ? actor.id : null,
+      ['137', '138'].includes(cStat) ? 'success' : 'sefaz_notice',
+      company.last_nsu || '000000000000000',
+      docsFound,
+      importedCount,
+      message,
+    ]
+  );
+
+  return { ok: true, cStat, xMotivo, docsFound, importedCount, message };
+}
+
 module.exports = {
   syncCompanyWithSefaz,
+  fetchInvoiceByAccessKey,
   simulateCompanyInvoices,
   makeAccessKey,
 };

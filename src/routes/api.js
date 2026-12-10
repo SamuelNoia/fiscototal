@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
+const { version: appVersion } = require('../../package.json');
 const { query, withTransaction } = require('../db/pool');
 const {
   hashPassword,
@@ -15,14 +16,19 @@ const {
 } = require('../utils/crypto');
 const { readJson, sendJson, sendError, parseCookies } = require('../utils/http');
 const { parseNFeXml } = require('../utils/xmlParser');
+const { parsePfxBuffer } = require('../utils/pfxHelper');
 const { generateDanfePdf } = require('../utils/pdfGenerator');
 const {
   ingestParsedNFe,
   applyFiscalUpdate,
+  revalidateInvoice,
+  revalidateCompanyInvoices,
+  sendToAnalysis,
+  unmarkErpEntry,
   registerErpEntry,
   logInvoiceAction,
 } = require('../services/invoiceService');
-const { syncCompanyWithSefaz, simulateCompanyInvoices } = require('../services/sefazService');
+const { syncCompanyWithSefaz, fetchInvoiceByAccessKey, simulateCompanyInvoices } = require('../services/sefazService');
 const { getReports } = require('../services/reportService');
 
 async function getUserCompanyIds(user) {
@@ -91,7 +97,7 @@ async function handleApi(req, res) {
     // Healthcheck (public)
     if (pathname === '/api/health' && method === 'GET') {
       await query('SELECT 1');
-      return sendJson(res, 200, { status: 'ok', service: 'fiscototal', timestamp: new Date().toISOString() });
+      return sendJson(res, 200, { status: 'ok', service: 'fiscototal', version: appVersion, timestamp: new Date().toISOString() });
     }
 
     // Auth: Login / Logout
@@ -319,6 +325,13 @@ async function handleApi(req, res) {
         return sendJson(res, 400, { error: 'Arquivo de certificado A1 inválido.' });
       }
 
+      let parsedMeta;
+      try {
+        parsedMeta = parsePfxBuffer(pfxBuf, body.password);
+      } catch (pfxErr) {
+        return sendJson(res, 400, { error: pfxErr.message });
+      }
+
       const pfxEnc = encryptBuffer(pfxBuf);
       const pwdEnc = encryptBuffer(Buffer.from(String(body.password), 'utf8'));
 
@@ -333,13 +346,20 @@ async function handleApi(req, res) {
         [
           pfxEnc,
           pwdEnc,
-          body.cert_subject || 'Certificado Digital A1 ICP-Brasil',
-          body.valid_until ? new Date(body.valid_until) : null,
+          body.cert_subject || parsedMeta.subject || 'Certificado Digital A1 ICP-Brasil',
+          body.valid_until ? new Date(body.valid_until) : (parsedMeta.validUntil || null),
           companyId,
         ]
       );
-      await writeSystemAudit(user, 'CERT_A1_UPLOADED', 'company', companyId, {});
-      return sendJson(res, 200, { ok: true, message: 'Certificado A1 armazenado com criptografia AES-256-GCM.' });
+      await writeSystemAudit(user, 'CERT_A1_UPLOADED', 'company', companyId, {
+        subject: parsedMeta.subject || null,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        subject: parsedMeta.subject,
+        valid_until: parsedMeta.validUntil,
+        message: 'Certificado A1 validado e armazenado com criptografia AES-256-GCM.',
+      });
     }
 
     const syncMatch = pathname.match(/^\/api\/companies\/(\d+)\/sync-sefaz$/);
@@ -349,7 +369,22 @@ async function handleApi(req, res) {
       await resolveScopedCompanyIds(user, companyId);
       const cRes = await query('SELECT * FROM companies WHERE id = $1', [companyId]);
       const result = await syncCompanyWithSefaz({ company: cRes.rows[0], actor: user });
-      return sendJson(res, result.ok ? 200 : 200, result);
+      return sendJson(res, 200, result);
+    }
+
+    const syncKeyMatch = pathname.match(/^\/api\/companies\/(\d+)\/sync-by-key$/);
+    if (syncKeyMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(syncKeyMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+      const cRes = await query('SELECT * FROM companies WHERE id = $1', [companyId]);
+      const result = await fetchInvoiceByAccessKey({
+        company: cRes.rows[0],
+        accessKey: body.access_key,
+        actor: user,
+      });
+      return sendJson(res, 200, result);
     }
 
     const simMatch = pathname.match(/^\/api\/companies\/(\d+)\/simulate-nfe$/);
@@ -552,6 +587,27 @@ async function handleApi(req, res) {
       return sendJson(res, 200, { rules: resRules.rows });
     }
 
+function sanitizeRuleConfig(ruleType, cfg = {}) {
+  const out = { ...(cfg || {}) };
+  if (['cfop_allowed', 'ncm_blocked', 'ncm_allowed', 'cst_csosn_allowed'].includes(ruleType)) {
+    const rawList = Array.isArray(out.codes)
+      ? out.codes
+      : typeof out.codes === 'string'
+        ? out.codes.split(/[\s,;]+/)
+        : [];
+    out.codes = rawList.map(cleanDigits).filter(Boolean);
+  }
+  if (['supplier_whitelist', 'supplier_blacklist'].includes(ruleType)) {
+    const rawList = Array.isArray(out.cnpjs)
+      ? out.cnpjs
+      : typeof out.cnpjs === 'string'
+        ? out.cnpjs.split(/[\s,;]+/)
+        : [];
+    out.cnpjs = rawList.map(cleanDigits).filter(Boolean);
+  }
+  return out;
+}
+
     if (pathname === '/api/rules' && method === 'POST') {
       requireRole(user, ['admin', 'accountant']);
       const body = await readJson(req);
@@ -560,6 +616,7 @@ async function handleApi(req, res) {
       if (!body.name || !body.rule_type) {
         return sendJson(res, 400, { error: 'Nome e tipo da regra são obrigatórios.' });
       }
+      const cleanConfig = sanitizeRuleConfig(body.rule_type, body.config || {});
       const ins = await query(
         `INSERT INTO business_rules (company_id, name, description, rule_type, config, severity, created_by)
          VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7) RETURNING *`,
@@ -568,7 +625,7 @@ async function handleApi(req, res) {
           body.name.trim(),
           body.description || '',
           body.rule_type,
-          JSON.stringify(body.config || {}),
+          JSON.stringify(cleanConfig),
           body.severity === 'warning' ? 'warning' : 'divergence',
           user.id,
         ]
@@ -589,6 +646,9 @@ async function handleApi(req, res) {
       await resolveScopedCompanyIds(user, existing.rows[0].company_id);
 
       const body = await readJson(req);
+      const cleanConfig = body.config
+        ? sanitizeRuleConfig(existing.rows[0].rule_type, body.config)
+        : null;
       const upd = await query(
         `UPDATE business_rules
          SET name = COALESCE($1, name),
@@ -601,7 +661,7 @@ async function handleApi(req, res) {
         [
           body.name || null,
           body.description !== undefined ? body.description : null,
-          body.config ? JSON.stringify(body.config) : null,
+          cleanConfig ? JSON.stringify(cleanConfig) : null,
           body.severity || null,
           body.active !== undefined ? Boolean(body.active) : null,
           ruleId,
@@ -627,6 +687,9 @@ async function handleApi(req, res) {
 
       const status = urlObj.searchParams.get('status');
       const search = (urlObj.searchParams.get('q') || '').trim();
+      const fromParam = urlObj.searchParams.get('from');
+      const toParam = urlObj.searchParams.get('to');
+      const dateField = urlObj.searchParams.get('date_field') === 'received_at' ? 'received_at' : 'issued_at';
       const params = [companyIds];
       const filters = ['i.company_id = ANY($1::int[])'];
 
@@ -641,7 +704,23 @@ async function handleApi(req, res) {
       if (search) {
         params.push(`%${search}%`);
         const idx = params.length;
-        filters.push(`(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx})`);
+        filters.push(
+          `(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx} OR c.razao_social ILIKE $${idx} OR c.cnpj ILIKE $${idx})`
+        );
+      }
+      if (fromParam) {
+        const fromDate = new Date(fromParam);
+        if (!Number.isNaN(fromDate.getTime())) {
+          params.push(fromDate);
+          filters.push(`i.${dateField} >= $${params.length}`);
+        }
+      }
+      if (toParam) {
+        const toDate = new Date(toParam);
+        if (!Number.isNaN(toDate.getTime())) {
+          params.push(toDate);
+          filters.push(`i.${dateField} <= $${params.length}`);
+        }
       }
 
       const listRes = await query(
@@ -674,7 +753,7 @@ async function handleApi(req, res) {
     }
 
     if (pathname === '/api/invoices/import-xml' && method === 'POST') {
-      requireRole(user, ['admin', 'accountant']);
+      requireRole(user, ['admin', 'accountant', 'company_user']);
       const body = await readJson(req);
       const companyId = Number(body.company_id);
       await resolveScopedCompanyIds(user, companyId);
@@ -689,33 +768,39 @@ async function handleApi(req, res) {
       const results = [];
 
       for (const xmlText of xmlList) {
-        const parsed = parseNFeXml(xmlText);
-        if (parsed.kind !== 'procNFe') {
-          results.push({ ok: false, error: 'XML é apenas resumo (resNFe) sem itens completos.' });
-          continue;
-        }
-        if (parsed.dest_cnpj && parsed.dest_cnpj !== company.cnpj && !body.ignore_dest_mismatch) {
-          results.push({
-            ok: false,
-            access_key: parsed.access_key,
-            error: `CNPJ destinatário do XML (${parsed.dest_cnpj}) difere da empresa selecionada (${company.cnpj}).`,
+        try {
+          const parsed = parseNFeXml(xmlText);
+          if (parsed.kind !== 'procNFe') {
+            results.push({ ok: false, error: 'XML é apenas resumo (resNFe) sem itens completos.' });
+            continue;
+          }
+          if (parsed.dest_cnpj && parsed.dest_cnpj !== company.cnpj && !body.ignore_dest_mismatch) {
+            results.push({
+              ok: false,
+              access_key: parsed.access_key,
+              error: `CNPJ destinatário do XML (${parsed.dest_cnpj}) difere da empresa selecionada (${company.cnpj}).`,
+            });
+            continue;
+          }
+          const ing = await ingestParsedNFe({
+            company,
+            parsedNFe: parsed,
+            source: 'xml_import',
+            actor: user,
           });
-          continue;
+          results.push({
+            ok: true,
+            created: ing.created,
+            upgraded: ing.upgraded,
+            duplicate: ing.duplicate,
+            invoice_id: ing.invoice ? ing.invoice.id : ing.invoiceId,
+            nfe_number: parsed.nfe_number,
+            status: ing.invoice ? ing.invoice.status : ing.status,
+            access_key: parsed.access_key,
+          });
+        } catch (xmlErr) {
+          results.push({ ok: false, error: xmlErr.message });
         }
-        const ing = await ingestParsedNFe({
-          company,
-          parsedNFe: parsed,
-          source: 'xml_import',
-          actor: user,
-        });
-        results.push({
-          ok: true,
-          created: ing.created,
-          duplicate: ing.duplicate,
-          invoice_id: ing.invoice ? ing.invoice.id : ing.invoiceId,
-          status: ing.invoice ? ing.invoice.status : ing.status,
-          access_key: parsed.access_key,
-        });
       }
 
       return sendJson(res, 201, { results });
@@ -744,11 +829,94 @@ async function handleApi(req, res) {
         [invoiceId]
       );
 
+      let xmlDetails = null;
+      if (invoice.raw_xml) {
+        try {
+          xmlDetails = parseNFeXml(invoice.raw_xml);
+          delete xmlDetails.raw_xml;
+        } catch {
+          xmlDetails = null;
+        }
+      }
+
       return sendJson(res, 200, {
         invoice,
         items: itemsRes.rows,
         history: historyRes.rows,
+        xml_details: xmlDetails,
       });
+    }
+
+    if (pathname === '/api/invoices/revalidate-all' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req);
+      const companyIds = await resolveScopedCompanyIds(user, body.company_id || 'all');
+      const allUpdated = [];
+      for (const cid of companyIds) {
+        const resList = await revalidateCompanyInvoices({
+          companyId: cid,
+          actor: user,
+          includeEntered: Boolean(body.include_entered),
+        });
+        allUpdated.push(...resList);
+      }
+      return sendJson(res, 200, {
+        updated_count: allUpdated.length,
+        invoices: allUpdated,
+      });
+    }
+
+    const invRevalMatch = pathname.match(/^\/api\/invoices\/(\d+)\/revalidate$/);
+    if (invRevalMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const invoiceId = Number(invRevalMatch[1]);
+      const checkRes = await query('SELECT company_id FROM invoices WHERE id = $1', [invoiceId]);
+      if (checkRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      await resolveScopedCompanyIds(user, checkRes.rows[0].company_id);
+
+      const body = await readJson(req);
+      const updated = await revalidateInvoice({
+        invoiceId,
+        actor: user,
+        mode: body.mode || 'auto',
+        notes: body.notes,
+      });
+      return sendJson(res, 200, { invoice: updated });
+    }
+
+    const invSendAnalysisMatch = pathname.match(/^\/api\/invoices\/(\d+)\/send-to-analysis$/);
+    if (invSendAnalysisMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant', 'company_user']);
+      const invoiceId = Number(invSendAnalysisMatch[1]);
+      const checkRes = await query('SELECT company_id FROM invoices WHERE id = $1', [invoiceId]);
+      if (checkRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      await resolveScopedCompanyIds(user, checkRes.rows[0].company_id);
+
+      const body = await readJson(req);
+      const updated = await sendToAnalysis({
+        invoiceId,
+        actor: user,
+        reason: body.reason,
+      });
+      return sendJson(res, 200, { invoice: updated });
+    }
+
+    const invUnmarkMatch = pathname.match(/^\/api\/invoices\/(\d+)\/unmark-entry$/);
+    if (invUnmarkMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const invoiceId = Number(invUnmarkMatch[1]);
+      const checkRes = await query('SELECT company_id FROM invoices WHERE id = $1', [invoiceId]);
+      if (checkRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      await resolveScopedCompanyIds(user, checkRes.rows[0].company_id);
+
+      const body = await readJson(req);
+      const updated = await unmarkErpEntry({
+        invoiceId,
+        actor: user,
+        targetStatus: body.target_status || 'pronta_entrada',
+        reason: body.reason,
+      });
+      return sendJson(res, 200, { invoice: updated });
     }
 
     const invFiscalMatch = pathname.match(/^\/api\/invoices\/(\d+)\/fiscal$/);
@@ -837,10 +1005,20 @@ async function handleApi(req, res) {
         [invoiceId]
       );
 
+      let xmlDetails = null;
+      if (invoice.raw_xml) {
+        try {
+          xmlDetails = parseNFeXml(invoice.raw_xml);
+        } catch {
+          xmlDetails = null;
+        }
+      }
+
       const pdfBuffer = generateDanfePdf({
         invoice,
         company: compRes.rows[0],
         items: itemsRes.rows,
+        xmlDetails,
       });
 
       await logInvoiceAction({

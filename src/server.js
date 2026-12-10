@@ -23,22 +23,29 @@ const server = http.createServer(async (req, res) => {
   return serveStaticFile(res, PUBLIC_DIR, target);
 });
 
+async function runScheduledSefazSweep() {
+  try {
+    const res = await query(
+      `SELECT * FROM companies
+       WHERE active = TRUE
+         AND cert_pfx_enc IS NOT NULL
+         AND (last_sync_at IS NULL OR last_sync_at < NOW() - INTERVAL '62 minutes')
+       ORDER BY id ASC`
+    );
+    for (const company of res.rows) {
+      await syncCompanyWithSefaz({ company, actor: null });
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  } catch (err) {
+    console.error('[SEFAZ] Erro no agendamento automático:', err.message);
+  }
+}
+
 async function startAutoSyncScheduler() {
   if (!config.sefazAutoSyncMinutes || config.sefazAutoSyncMinutes <= 0) return;
   const intervalMs = config.sefazAutoSyncMinutes * 60 * 1000;
-  console.log(`[SEFAZ] Auto-sync ativado a cada ${config.sefazAutoSyncMinutes} minuto(s).`);
-  setInterval(async () => {
-    try {
-      const res = await query(
-        'SELECT * FROM companies WHERE active = TRUE AND cert_pfx_enc IS NOT NULL'
-      );
-      for (const company of res.rows) {
-        await syncCompanyWithSefaz({ company, actor: null });
-      }
-    } catch (err) {
-      console.error('[SEFAZ] Erro no agendamento automático:', err.message);
-    }
-  }, intervalMs);
+  console.log(`[SEFAZ] Auto-sync ativado a cada ${config.sefazAutoSyncMinutes} minuto(s) para todas as empresas.`);
+  setInterval(runScheduledSefazSweep, intervalMs);
 }
 
 async function bootstrap() {

@@ -22,7 +22,7 @@ const config = {
   sessionSecret: process.env.SESSION_SECRET || 'fiscototal_dev_session_secret_change_in_prod_2026',
   certKey: deriveKey(process.env.CERT_ENCRYPTION_KEY, 'fiscototal_32byte_aes_key_prod_26'),
   sessionTtlSeconds: Number(process.env.SESSION_TTL_SECONDS || 60 * 60 * 12),
-  sefazAutoSyncMinutes: Number(process.env.SEFAZ_AUTO_SYNC_MINUTES || 0),
+  sefazAutoSyncMinutes: Number(process.env.SEFAZ_AUTO_SYNC_MINUTES ?? 120),
 };
 
 module.exports = config;

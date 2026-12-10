@@ -1,6 +1,6 @@
 {
   "name": "fiscototal",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Plataforma inteligente de captura, auditoria fiscal automatizada, Kanban contábil e integração de entrada de NF-e (estilo Qive) com PostgreSQL e Docker.",
   "main": "src/server.js",
   "scripts": {
