@@ -1,0 +1,45 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: fiscototal-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PGUSER:-fiscototal}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-fiscototal_secret}
+      POSTGRES_DB: ${PGDATABASE:-fiscototal}
+    volumes:
+      - fiscototal_pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-fiscototal} -d ${PGDATABASE:-fiscototal}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/samuelnoia/fiscototal:latest
+    container_name: fiscototal-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${PGUSER:-fiscototal}
+      PGPASSWORD: ${PGPASSWORD:-fiscototal_secret}
+      PGDATABASE: ${PGDATABASE:-fiscototal}
+      SESSION_SECRET: ${SESSION_SECRET:-fiscototal_dev_session_secret_change_in_prod_2026}
+      CERT_ENCRYPTION_KEY: ${CERT_ENCRYPTION_KEY:-fiscototal_32byte_aes_key_prod_26}
+      SEFAZ_AUTO_SYNC_MINUTES: ${SEFAZ_AUTO_SYNC_MINUTES:-0}
+    ports:
+      - "${PORT:-3000}:3000"
+
+volumes:
+  fiscototal_pgdata:

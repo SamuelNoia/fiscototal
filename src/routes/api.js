@@ -1,0 +1,946 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { URL } = require('url');
+const { query, withTransaction } = require('../db/pool');
+const {
+  hashPassword,
+  verifyPassword,
+  signToken,
+  verifyToken,
+  encryptBuffer,
+  cleanDigits,
+  isValidCnpj,
+} = require('../utils/crypto');
+const { readJson, sendJson, sendError, parseCookies } = require('../utils/http');
+const { parseNFeXml } = require('../utils/xmlParser');
+const { generateDanfePdf } = require('../utils/pdfGenerator');
+const {
+  ingestParsedNFe,
+  applyFiscalUpdate,
+  registerErpEntry,
+  logInvoiceAction,
+} = require('../services/invoiceService');
+const { syncCompanyWithSefaz, simulateCompanyInvoices } = require('../services/sefazService');
+const { getReports } = require('../services/reportService');
+
+async function getUserCompanyIds(user) {
+  if (user.role === 'admin') {
+    const res = await query('SELECT id FROM companies WHERE active = TRUE ORDER BY id ASC');
+    return res.rows.map((r) => r.id);
+  }
+  const res = await query(
+    `SELECT uca.company_id
+     FROM user_company_access uca
+     JOIN companies c ON c.id = uca.company_id
+     WHERE uca.user_id = $1 AND c.active = TRUE
+     ORDER BY uca.company_id ASC`,
+    [user.id]
+  );
+  return res.rows.map((r) => r.company_id);
+}
+
+async function resolveScopedCompanyIds(user, requestedCompanyId) {
+  const permitted = await getUserCompanyIds(user);
+  if (requestedCompanyId && requestedCompanyId !== 'all') {
+    const cid = Number(requestedCompanyId);
+    if (!permitted.includes(cid)) {
+      throw Object.assign(new Error('Você não possui acesso a este CNPJ.'), { statusCode: 403 });
+    }
+    return [cid];
+  }
+  return permitted;
+}
+
+async function writeSystemAudit(actor, action, targetType, targetId, details = {}) {
+  await query(
+    `INSERT INTO system_audit_logs (actor_id, actor_name, actor_role, action, target_type, target_id, details)
+     VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+    [actor.id, actor.name, actor.role, action, targetType, String(targetId || ''), JSON.stringify(details)]
+  );
+}
+
+async function authenticate(req) {
+  const auth = req.headers.authorization || '';
+  const cookies = parseCookies(req);
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : cookies.fiscototal_token;
+  if (!token) return null;
+  const decoded = verifyToken(token);
+  if (!decoded || !decoded.uid) return null;
+  const res = await query(
+    'SELECT id, name, email, role, active FROM users WHERE id = $1',
+    [decoded.uid]
+  );
+  if (res.rows.length === 0 || !res.rows[0].active) return null;
+  return res.rows[0];
+}
+
+function requireRole(user, roles) {
+  if (!roles.includes(user.role)) {
+    throw Object.assign(new Error('Permissão insuficiente para esta operação.'), { statusCode: 403 });
+  }
+}
+
+async function handleApi(req, res) {
+  const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  const pathname = urlObj.pathname;
+  const method = req.method.toUpperCase();
+
+  try {
+    // Healthcheck (public)
+    if (pathname === '/api/health' && method === 'GET') {
+      await query('SELECT 1');
+      return sendJson(res, 200, { status: 'ok', service: 'fiscototal', timestamp: new Date().toISOString() });
+    }
+
+    // Auth: Login / Logout
+    if (pathname === '/api/auth/login' && method === 'POST') {
+      const { email, password } = await readJson(req);
+      if (!email || !password) {
+        return sendJson(res, 400, { error: 'Informe e-mail e senha.' });
+      }
+      const uRes = await query('SELECT * FROM users WHERE LOWER(email) = LOWER($1)', [String(email).trim()]);
+      if (uRes.rows.length === 0) {
+        return sendJson(res, 401, { error: 'Credenciais inválidas.' });
+      }
+      const user = uRes.rows[0];
+      if (!user.active) {
+        return sendJson(res, 403, { error: 'Usuário desativado. Contate o contador ou administrador.' });
+      }
+      if (!verifyPassword(password, user.password_hash)) {
+        return sendJson(res, 401, { error: 'Credenciais inválidas.' });
+      }
+
+      const token = signToken({ uid: user.id, role: user.role });
+      await writeSystemAudit(user, 'LOGIN', 'user', user.id, { email: user.email });
+      const companies = await getAccessibleCompaniesPayload(user);
+      return sendJson(
+        res,
+        200,
+        {
+          token,
+          user: { id: user.id, name: user.name, email: user.email, role: user.role },
+          companies,
+        },
+        {
+          'Set-Cookie': `fiscototal_token=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax`,
+        }
+      );
+    }
+
+    if (pathname === '/api/auth/logout' && method === 'POST') {
+      return sendJson(
+        res,
+        200,
+        { ok: true },
+        { 'Set-Cookie': 'fiscototal_token=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax' }
+      );
+    }
+
+    // All routes below require authentication
+    const user = await authenticate(req);
+    if (!user) {
+      return sendJson(res, 401, { error: 'Sessão expirada ou não autenticada.' });
+    }
+
+    // Current session context
+    if (pathname === '/api/auth/me' && method === 'GET') {
+      const companies = await getAccessibleCompaniesPayload(user);
+      return sendJson(res, 200, {
+        user: { id: user.id, name: user.name, email: user.email, role: user.role },
+        companies,
+      });
+    }
+
+    // Dashboard overview
+    if (pathname === '/api/dashboard' && method === 'GET') {
+      const companyIds = await resolveScopedCompanyIds(user, urlObj.searchParams.get('company_id'));
+      if (companyIds.length === 0) {
+        return sendJson(res, 200, {
+          kpis: {
+            total_invoices: 0,
+            divergencia: 0,
+            em_analise: 0,
+            pronta_entrada: 0,
+            entrada_realizada: 0,
+            total_value: 0,
+          },
+          recentInvoices: [],
+          syncLogs: [],
+        });
+      }
+
+      const kpiRes = await query(
+        `SELECT
+           COUNT(*)::int AS total_invoices,
+           COUNT(*) FILTER (WHERE status = 'divergencia')::int AS divergencia,
+           COUNT(*) FILTER (WHERE status = 'em_analise')::int AS em_analise,
+           COUNT(*) FILTER (WHERE status = 'pronta_entrada')::int AS pronta_entrada,
+           COUNT(*) FILTER (WHERE status = 'entrada_realizada')::int AS entrada_realizada,
+           COALESCE(SUM(total_value), 0)::numeric(14,2) AS total_value
+         FROM invoices
+         WHERE company_id = ANY($1::int[])`,
+        [companyIds]
+      );
+
+      const recentRes = await query(
+        `SELECT i.id, i.company_id, c.razao_social AS company_name, c.cnpj AS company_cnpj,
+                i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source,
+                i.supplier_cnpj, i.supplier_name, i.total_value, i.status, i.divergence_count,
+                i.erp_protocol
+         FROM invoices i
+         JOIN companies c ON c.id = i.company_id
+         WHERE i.company_id = ANY($1::int[])
+         ORDER BY i.received_at DESC
+         LIMIT 10`,
+        [companyIds]
+      );
+
+      const syncRes = await query(
+        `SELECT l.*, c.razao_social AS company_name, c.cnpj AS company_cnpj
+         FROM sefaz_sync_logs l
+         JOIN companies c ON c.id = l.company_id
+         WHERE l.company_id = ANY($1::int[])
+         ORDER BY l.created_at DESC
+         LIMIT 8`,
+        [companyIds]
+      );
+
+      return sendJson(res, 200, {
+        kpis: kpiRes.rows[0],
+        recentInvoices: recentRes.rows,
+        syncLogs: syncRes.rows,
+      });
+    }
+
+    // ==================== COMPANIES ====================
+    if (pathname === '/api/companies' && method === 'GET') {
+      const companies = await getAccessibleCompaniesPayload(user);
+      return sendJson(res, 200, { companies });
+    }
+
+    if (pathname === '/api/companies' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req);
+      const cnpj = cleanDigits(body.cnpj);
+      if (!isValidCnpj(cnpj)) {
+        return sendJson(res, 400, { error: 'CNPJ inválido. Verifique os 14 dígitos informados.' });
+      }
+      if (!body.razao_social) {
+        return sendJson(res, 400, { error: 'Razão Social é obrigatória.' });
+      }
+
+      const company = await withTransaction(async (client) => {
+        const dup = await client.query('SELECT id FROM companies WHERE cnpj = $1', [cnpj]);
+        if (dup.rows.length > 0) {
+          throw Object.assign(new Error('Este CNPJ já está cadastrado no FiscoTotal.'), { statusCode: 409 });
+        }
+
+        const cRes = await client.query(
+          `INSERT INTO companies (
+            cnpj, razao_social, nome_fantasia, ie, uf, crt, sefaz_env, erp_webhook_url, erp_api_key, created_by
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+          [
+            cnpj,
+            body.razao_social.trim(),
+            (body.nome_fantasia || body.razao_social).trim(),
+            body.ie || '',
+            (body.uf || 'SP').toUpperCase().slice(0, 2),
+            String(body.crt || '3'),
+            body.sefaz_env === 'producao' ? 'producao' : 'homologacao',
+            body.erp_webhook_url || null,
+            body.erp_api_key || null,
+            user.id,
+          ]
+        );
+        const created = cRes.rows[0];
+
+        // Accountant automatically gets manage access to the company they registered
+        await client.query(
+          `INSERT INTO user_company_access (user_id, company_id, granted_by, access_level)
+           VALUES ($1, $2, $3, 'manage')
+           ON CONFLICT (user_id, company_id) DO NOTHING`,
+          [user.id, created.id, user.id]
+        );
+
+        return created;
+      });
+
+      await writeSystemAudit(user, 'COMPANY_CREATED', 'company', company.id, { cnpj: company.cnpj });
+      return sendJson(res, 201, { company: sanitizeCompany(company) });
+    }
+
+    const companyMatch = pathname.match(/^\/api\/companies\/(\d+)$/);
+    if (companyMatch && method === 'PUT') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(companyMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+
+      const upd = await query(
+        `UPDATE companies
+         SET razao_social = COALESCE($1, razao_social),
+             nome_fantasia = COALESCE($2, nome_fantasia),
+             ie = COALESCE($3, ie),
+             uf = COALESCE($4, uf),
+             sefaz_env = COALESCE($5, sefaz_env),
+             erp_webhook_url = $6,
+             erp_api_key = $7,
+             updated_at = NOW()
+         WHERE id = $8 RETURNING *`,
+        [
+          body.razao_social || null,
+          body.nome_fantasia || null,
+          body.ie !== undefined ? body.ie : null,
+          body.uf ? body.uf.toUpperCase().slice(0, 2) : null,
+          body.sefaz_env || null,
+          body.erp_webhook_url || null,
+          body.erp_api_key || null,
+          companyId,
+        ]
+      );
+      await writeSystemAudit(user, 'COMPANY_UPDATED', 'company', companyId, { uf: upd.rows[0].uf });
+      return sendJson(res, 200, { company: sanitizeCompany(upd.rows[0]) });
+    }
+
+    const certMatch = pathname.match(/^\/api\/companies\/(\d+)\/certificate$/);
+    if (certMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(certMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+      if (!body.pfx_base64 || !body.password) {
+        return sendJson(res, 400, { error: 'Informe o arquivo .pfx (base64) e a senha do certificado A1.' });
+      }
+      const rawB64 = String(body.pfx_base64).replace(/^data:[^;]+;base64,/, '');
+      const pfxBuf = Buffer.from(rawB64, 'base64');
+      if (pfxBuf.length < 32) {
+        return sendJson(res, 400, { error: 'Arquivo de certificado A1 inválido.' });
+      }
+
+      const pfxEnc = encryptBuffer(pfxBuf);
+      const pwdEnc = encryptBuffer(Buffer.from(String(body.password), 'utf8'));
+
+      await query(
+        `UPDATE companies
+         SET cert_pfx_enc = $1,
+             cert_password_enc = $2,
+             cert_subject = $3,
+             cert_valid_until = $4,
+             updated_at = NOW()
+         WHERE id = $5`,
+        [
+          pfxEnc,
+          pwdEnc,
+          body.cert_subject || 'Certificado Digital A1 ICP-Brasil',
+          body.valid_until ? new Date(body.valid_until) : null,
+          companyId,
+        ]
+      );
+      await writeSystemAudit(user, 'CERT_A1_UPLOADED', 'company', companyId, {});
+      return sendJson(res, 200, { ok: true, message: 'Certificado A1 armazenado com criptografia AES-256-GCM.' });
+    }
+
+    const syncMatch = pathname.match(/^\/api\/companies\/(\d+)\/sync-sefaz$/);
+    if (syncMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(syncMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const cRes = await query('SELECT * FROM companies WHERE id = $1', [companyId]);
+      const result = await syncCompanyWithSefaz({ company: cRes.rows[0], actor: user });
+      return sendJson(res, result.ok ? 200 : 200, result);
+    }
+
+    const simMatch = pathname.match(/^\/api\/companies\/(\d+)\/simulate-nfe$/);
+    if (simMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(simMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+      const cRes = await query('SELECT * FROM companies WHERE id = $1', [companyId]);
+      const created = await simulateCompanyInvoices({
+        company: cRes.rows[0],
+        mode: body.mode || 'mixed',
+        actor: user,
+      });
+      return sendJson(res, 201, {
+        created_count: created.length,
+        invoices: created.map((i) => ({ id: i.id, nfe_number: i.nfe_number, status: i.status })),
+      });
+    }
+
+    // ==================== USERS & CNPJ ACCESS ====================
+    if (pathname === '/api/users' && method === 'GET') {
+      requireRole(user, ['admin', 'accountant']);
+      let usersRes;
+      if (user.role === 'admin') {
+        usersRes = await query(
+          `SELECT u.id, u.name, u.email, u.role, u.active, u.created_at,
+                  COALESCE(
+                    (SELECT json_agg(json_build_object('id', c.id, 'cnpj', c.cnpj, 'razao_social', c.razao_social, 'access_level', uca.access_level) ORDER BY c.id)
+                     FROM user_company_access uca
+                     JOIN companies c ON c.id = uca.company_id
+                     WHERE uca.user_id = u.id),
+                    '[]'::json
+                  ) AS companies
+           FROM users u
+           ORDER BY u.id ASC`
+        );
+      } else {
+        const myCompanyIds = await getUserCompanyIds(user);
+        usersRes = await query(
+          `SELECT u.id, u.name, u.email, u.role, u.active, u.created_at,
+                  COALESCE(
+                    (SELECT json_agg(json_build_object('id', c.id, 'cnpj', c.cnpj, 'razao_social', c.razao_social, 'access_level', uca.access_level) ORDER BY c.id)
+                     FROM user_company_access uca
+                     JOIN companies c ON c.id = uca.company_id
+                     WHERE uca.user_id = u.id AND uca.company_id = ANY($1::int[])),
+                    '[]'::json
+                  ) AS companies
+           FROM users u
+           WHERE u.role = 'company_user'
+             AND (
+               u.created_by = $2
+               OR EXISTS (
+                 SELECT 1 FROM user_company_access uca2
+                 WHERE uca2.user_id = u.id AND uca2.company_id = ANY($1::int[])
+               )
+             )
+           ORDER BY u.id ASC`,
+          [myCompanyIds.length ? myCompanyIds : [-1], user.id]
+        );
+      }
+      return sendJson(res, 200, { users: usersRes.rows });
+    }
+
+    if (pathname === '/api/users' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req);
+      if (!body.name || !body.email || !body.password) {
+        return sendJson(res, 400, { error: 'Nome, e-mail e senha são obrigatórios.' });
+      }
+      const targetRole = user.role === 'admin' ? (body.role || 'company_user') : 'company_user';
+      if (user.role === 'accountant' && body.role && body.role !== 'company_user') {
+        return sendJson(res, 403, { error: 'Contadores podem cadastrar apenas usuários operacionais da empresa (company_user).' });
+      }
+
+      const requestedIds = Array.isArray(body.company_ids) ? body.company_ids.map(Number).filter(Boolean) : [];
+      const actorCompanyIds = await getUserCompanyIds(user);
+
+      // STRICT RULE: Accountant can ONLY grant access to CNPJs that the accountant themselves has access to
+      if (user.role === 'accountant') {
+        for (const cid of requestedIds) {
+          if (!actorCompanyIds.includes(cid)) {
+            return sendJson(res, 403, {
+              error: `Acesso negado ao CNPJ/empresa ID ${cid}: o contador só pode liberar CNPJs aos quais ele próprio possui acesso.`,
+            });
+          }
+        }
+      }
+
+      const createdUser = await withTransaction(async (client) => {
+        const dup = await client.query('SELECT id FROM users WHERE LOWER(email) = LOWER($1)', [body.email.trim()]);
+        if (dup.rows.length > 0) {
+          throw Object.assign(new Error('Já existe um usuário com este e-mail.'), { statusCode: 409 });
+        }
+        const uRes = await client.query(
+          `INSERT INTO users (name, email, password_hash, role, created_by)
+           VALUES ($1, $2, $3, $4, $5) RETURNING id, name, email, role, active, created_at`,
+          [body.name.trim(), body.email.trim().toLowerCase(), hashPassword(body.password), targetRole, user.id]
+        );
+        const nu = uRes.rows[0];
+        const accessLevel = targetRole === 'accountant' ? 'manage' : 'operate';
+        for (const cid of requestedIds) {
+          await client.query(
+            `INSERT INTO user_company_access (user_id, company_id, granted_by, access_level)
+             VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, company_id) DO NOTHING`,
+            [nu.id, cid, user.id, accessLevel]
+          );
+        }
+        return nu;
+      });
+
+      await writeSystemAudit(user, 'USER_CREATED', 'user', createdUser.id, {
+        role: createdUser.role,
+        company_ids: requestedIds,
+      });
+      return sendJson(res, 201, { user: createdUser });
+    }
+
+    const userCompaniesMatch = pathname.match(/^\/api\/users\/(\d+)\/companies$/);
+    if (userCompaniesMatch && method === 'PUT') {
+      requireRole(user, ['admin', 'accountant']);
+      const targetUserId = Number(userCompaniesMatch[1]);
+      const body = await readJson(req);
+      const requestedIds = Array.isArray(body.company_ids) ? body.company_ids.map(Number).filter(Boolean) : [];
+      const actorCompanyIds = await getUserCompanyIds(user);
+
+      const targetRes = await query('SELECT id, role FROM users WHERE id = $1', [targetUserId]);
+      if (targetRes.rows.length === 0) {
+        return sendJson(res, 404, { error: 'Usuário não encontrado.' });
+      }
+      const targetUser = targetRes.rows[0];
+
+      if (user.role === 'accountant') {
+        if (targetUser.role !== 'company_user') {
+          return sendJson(res, 403, { error: 'Contadores só podem gerenciar acessos de usuários de empresa.' });
+        }
+        for (const cid of requestedIds) {
+          if (!actorCompanyIds.includes(cid)) {
+            return sendJson(res, 403, {
+              error: `Você não pode conceder acesso à empresa ID ${cid} porque não possui acesso a este CNPJ.`,
+            });
+          }
+        }
+      }
+
+      await withTransaction(async (client) => {
+        if (user.role === 'admin') {
+          await client.query('DELETE FROM user_company_access WHERE user_id = $1', [targetUserId]);
+        } else {
+          // Accountant only manages assignments within the companies the accountant has access to
+          await client.query(
+            'DELETE FROM user_company_access WHERE user_id = $1 AND company_id = ANY($2::int[])',
+            [targetUserId, actorCompanyIds.length ? actorCompanyIds : [-1]]
+          );
+        }
+        const level = targetUser.role === 'accountant' ? 'manage' : 'operate';
+        for (const cid of requestedIds) {
+          await client.query(
+            `INSERT INTO user_company_access (user_id, company_id, granted_by, access_level)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (user_id, company_id) DO UPDATE SET granted_by = EXCLUDED.granted_by`,
+            [targetUserId, cid, user.id, level]
+          );
+        }
+      });
+
+      await writeSystemAudit(user, 'USER_COMPANIES_UPDATED', 'user', targetUserId, { company_ids: requestedIds });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const userToggleMatch = pathname.match(/^\/api\/users\/(\d+)\/toggle$/);
+    if (userToggleMatch && method === 'PATCH') {
+      requireRole(user, ['admin', 'accountant']);
+      const targetId = Number(userToggleMatch[1]);
+      if (targetId === user.id) {
+        return sendJson(res, 400, { error: 'Você não pode desativar sua própria conta.' });
+      }
+      const tRes = await query('SELECT id, role, active FROM users WHERE id = $1', [targetId]);
+      if (tRes.rows.length === 0) return sendJson(res, 404, { error: 'Usuário não encontrado.' });
+      if (user.role === 'accountant' && tRes.rows[0].role !== 'company_user') {
+        return sendJson(res, 403, { error: 'Contadores só podem ativar/desativar usuários da empresa.' });
+      }
+      const upd = await query('UPDATE users SET active = NOT active, updated_at = NOW() WHERE id = $1 RETURNING id, active', [targetId]);
+      await writeSystemAudit(user, 'USER_TOGGLED', 'user', targetId, { active: upd.rows[0].active });
+      return sendJson(res, 200, upd.rows[0]);
+    }
+
+    // ==================== BUSINESS RULES ====================
+    if (pathname === '/api/rules' && method === 'GET') {
+      const companyIds = await resolveScopedCompanyIds(user, urlObj.searchParams.get('company_id'));
+      if (companyIds.length === 0) return sendJson(res, 200, { rules: [] });
+      const resRules = await query(
+        `SELECT r.*, c.razao_social AS company_name, c.cnpj AS company_cnpj
+         FROM business_rules r
+         JOIN companies c ON c.id = r.company_id
+         WHERE r.company_id = ANY($1::int[])
+         ORDER BY r.company_id ASC, r.id ASC`,
+        [companyIds]
+      );
+      return sendJson(res, 200, { rules: resRules.rows });
+    }
+
+    if (pathname === '/api/rules' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req);
+      const companyId = Number(body.company_id);
+      await resolveScopedCompanyIds(user, companyId);
+      if (!body.name || !body.rule_type) {
+        return sendJson(res, 400, { error: 'Nome e tipo da regra são obrigatórios.' });
+      }
+      const ins = await query(
+        `INSERT INTO business_rules (company_id, name, description, rule_type, config, severity, created_by)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7) RETURNING *`,
+        [
+          companyId,
+          body.name.trim(),
+          body.description || '',
+          body.rule_type,
+          JSON.stringify(body.config || {}),
+          body.severity === 'warning' ? 'warning' : 'divergence',
+          user.id,
+        ]
+      );
+      await writeSystemAudit(user, 'RULE_CREATED', 'business_rule', ins.rows[0].id, {
+        company_id: companyId,
+        rule_type: body.rule_type,
+      });
+      return sendJson(res, 201, { rule: ins.rows[0] });
+    }
+
+    const ruleMatch = pathname.match(/^\/api\/rules\/(\d+)$/);
+    if (ruleMatch && method === 'PUT') {
+      requireRole(user, ['admin', 'accountant']);
+      const ruleId = Number(ruleMatch[1]);
+      const existing = await query('SELECT * FROM business_rules WHERE id = $1', [ruleId]);
+      if (existing.rows.length === 0) return sendJson(res, 404, { error: 'Regra não encontrada.' });
+      await resolveScopedCompanyIds(user, existing.rows[0].company_id);
+
+      const body = await readJson(req);
+      const upd = await query(
+        `UPDATE business_rules
+         SET name = COALESCE($1, name),
+             description = COALESCE($2, description),
+             config = COALESCE($3::jsonb, config),
+             severity = COALESCE($4, severity),
+             active = COALESCE($5, active),
+             updated_at = NOW()
+         WHERE id = $6 RETURNING *`,
+        [
+          body.name || null,
+          body.description !== undefined ? body.description : null,
+          body.config ? JSON.stringify(body.config) : null,
+          body.severity || null,
+          body.active !== undefined ? Boolean(body.active) : null,
+          ruleId,
+        ]
+      );
+      return sendJson(res, 200, { rule: upd.rows[0] });
+    }
+
+    if (ruleMatch && method === 'DELETE') {
+      requireRole(user, ['admin', 'accountant']);
+      const ruleId = Number(ruleMatch[1]);
+      const existing = await query('SELECT company_id FROM business_rules WHERE id = $1', [ruleId]);
+      if (existing.rows.length === 0) return sendJson(res, 404, { error: 'Regra não encontrada.' });
+      await resolveScopedCompanyIds(user, existing.rows[0].company_id);
+      await query('DELETE FROM business_rules WHERE id = $1', [ruleId]);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    // ==================== INVOICES ====================
+    if (pathname === '/api/invoices' && method === 'GET') {
+      const companyIds = await resolveScopedCompanyIds(user, urlObj.searchParams.get('company_id'));
+      if (companyIds.length === 0) return sendJson(res, 200, { invoices: [] });
+
+      const status = urlObj.searchParams.get('status');
+      const search = (urlObj.searchParams.get('q') || '').trim();
+      const params = [companyIds];
+      const filters = ['i.company_id = ANY($1::int[])'];
+
+      if (status && status !== 'all') {
+        if (status === 'fiscal_pending') {
+          filters.push(`i.status IN ('divergencia', 'em_analise')`);
+        } else {
+          params.push(status);
+          filters.push(`i.status = $${params.length}`);
+        }
+      }
+      if (search) {
+        params.push(`%${search}%`);
+        const idx = params.length;
+        filters.push(`(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx})`);
+      }
+
+      const listRes = await query(
+        `SELECT i.id, i.company_id, c.razao_social AS company_name, c.cnpj AS company_cnpj,
+                i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source,
+                i.supplier_cnpj, i.supplier_name, i.supplier_uf,
+                i.total_products, i.total_icms, i.total_value,
+                i.status, i.divergences, i.divergence_count, i.fiscal_notes,
+                i.resolved_at, i.entered_at, i.erp_protocol
+         FROM invoices i
+         JOIN companies c ON c.id = i.company_id
+         WHERE ${filters.join(' AND ')}
+         ORDER BY i.received_at DESC
+         LIMIT 200`,
+        params
+      );
+
+      // Map user-facing status label cleanly
+      const invoices = listRes.rows.map((inv) => ({
+        ...inv,
+        user_status_label:
+          inv.status === 'divergencia' || inv.status === 'em_analise'
+            ? 'Em Análise no Fiscal'
+            : inv.status === 'pronta_entrada'
+              ? 'Pronta para Entrada'
+              : 'Entrada Realizada',
+      }));
+
+      return sendJson(res, 200, { invoices });
+    }
+
+    if (pathname === '/api/invoices/import-xml' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req);
+      const companyId = Number(body.company_id);
+      await resolveScopedCompanyIds(user, companyId);
+
+      const xmlList = Array.isArray(body.xmls) ? body.xmls : body.xml ? [body.xml] : [];
+      if (xmlList.length === 0) {
+        return sendJson(res, 400, { error: 'Envie ao menos um arquivo XML de NF-e.' });
+      }
+
+      const compRes = await query('SELECT * FROM companies WHERE id = $1', [companyId]);
+      const company = compRes.rows[0];
+      const results = [];
+
+      for (const xmlText of xmlList) {
+        const parsed = parseNFeXml(xmlText);
+        if (parsed.kind !== 'procNFe') {
+          results.push({ ok: false, error: 'XML é apenas resumo (resNFe) sem itens completos.' });
+          continue;
+        }
+        if (parsed.dest_cnpj && parsed.dest_cnpj !== company.cnpj && !body.ignore_dest_mismatch) {
+          results.push({
+            ok: false,
+            access_key: parsed.access_key,
+            error: `CNPJ destinatário do XML (${parsed.dest_cnpj}) difere da empresa selecionada (${company.cnpj}).`,
+          });
+          continue;
+        }
+        const ing = await ingestParsedNFe({
+          company,
+          parsedNFe: parsed,
+          source: 'xml_import',
+          actor: user,
+        });
+        results.push({
+          ok: true,
+          created: ing.created,
+          duplicate: ing.duplicate,
+          invoice_id: ing.invoice ? ing.invoice.id : ing.invoiceId,
+          status: ing.invoice ? ing.invoice.status : ing.status,
+          access_key: parsed.access_key,
+        });
+      }
+
+      return sendJson(res, 201, { results });
+    }
+
+    const invDetailMatch = pathname.match(/^\/api\/invoices\/(\d+)$/);
+    if (invDetailMatch && method === 'GET') {
+      const invoiceId = Number(invDetailMatch[1]);
+      const invRes = await query(
+        `SELECT i.*, c.razao_social AS company_name, c.cnpj AS company_cnpj, c.uf AS company_uf, c.ie AS company_ie
+         FROM invoices i
+         JOIN companies c ON c.id = i.company_id
+         WHERE i.id = $1`,
+        [invoiceId]
+      );
+      if (invRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      const invoice = invRes.rows[0];
+      await resolveScopedCompanyIds(user, invoice.company_id);
+
+      const itemsRes = await query(
+        'SELECT * FROM invoice_items WHERE invoice_id = $1 ORDER BY item_number ASC',
+        [invoiceId]
+      );
+      const historyRes = await query(
+        'SELECT * FROM invoice_history WHERE invoice_id = $1 ORDER BY created_at DESC',
+        [invoiceId]
+      );
+
+      return sendJson(res, 200, {
+        invoice,
+        items: itemsRes.rows,
+        history: historyRes.rows,
+      });
+    }
+
+    const invFiscalMatch = pathname.match(/^\/api\/invoices\/(\d+)\/fiscal$/);
+    if (invFiscalMatch && method === 'PATCH') {
+      requireRole(user, ['admin', 'accountant']);
+      const invoiceId = Number(invFiscalMatch[1]);
+      const checkRes = await query('SELECT company_id FROM invoices WHERE id = $1', [invoiceId]);
+      if (checkRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      await resolveScopedCompanyIds(user, checkRes.rows[0].company_id);
+
+      const body = await readJson(req);
+      const updated = await applyFiscalUpdate({
+        invoiceId,
+        actor: user,
+        itemAdjustments: Array.isArray(body.item_adjustments) ? body.item_adjustments : [],
+        fiscalNotes: body.fiscal_notes,
+        targetStatus: body.target_status,
+        revalidateRules: Boolean(body.revalidate_rules),
+      });
+
+      return sendJson(res, 200, { invoice: updated });
+    }
+
+    const invEnterMatch = pathname.match(/^\/api\/invoices\/(\d+)\/enter$/);
+    if (invEnterMatch && method === 'POST') {
+      const invoiceId = Number(invEnterMatch[1]);
+      const checkRes = await query('SELECT company_id FROM invoices WHERE id = $1', [invoiceId]);
+      if (checkRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      await resolveScopedCompanyIds(user, checkRes.rows[0].company_id);
+
+      const body = await readJson(req);
+      const result = await registerErpEntry({
+        invoiceId,
+        actor: user,
+        erpProtocol: body.erp_protocol,
+      });
+      return sendJson(res, 200, result);
+    }
+
+    const invXmlMatch = pathname.match(/^\/api\/invoices\/(\d+)\/xml$/);
+    if (invXmlMatch && method === 'GET') {
+      const invoiceId = Number(invXmlMatch[1]);
+      const invRes = await query('SELECT * FROM invoices WHERE id = $1', [invoiceId]);
+      if (invRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      const invoice = invRes.rows[0];
+      await resolveScopedCompanyIds(user, invoice.company_id);
+
+      if (user.role === 'company_user' && !['pronta_entrada', 'entrada_realizada'].includes(invoice.status)) {
+        return sendJson(res, 403, {
+          error: 'Download bloqueado: esta nota está Em Análise no Fiscal e ainda não foi liberada para entrada.',
+        });
+      }
+
+      await logInvoiceAction({
+        invoiceId: invoice.id,
+        companyId: invoice.company_id,
+        actor: user,
+        action: 'XML_DOWNLOAD',
+        notes: `XML baixado por ${user.name}.`,
+      });
+
+      res.writeHead(200, {
+        'Content-Type': 'application/xml; charset=utf-8',
+        'Content-Disposition': `attachment; filename="NFe-${invoice.access_key}.xml"`,
+      });
+      return res.end(invoice.raw_xml);
+    }
+
+    const invPdfMatch = pathname.match(/^\/api\/invoices\/(\d+)\/pdf$/);
+    if (invPdfMatch && method === 'GET') {
+      const invoiceId = Number(invPdfMatch[1]);
+      const invRes = await query('SELECT * FROM invoices WHERE id = $1', [invoiceId]);
+      if (invRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      const invoice = invRes.rows[0];
+      await resolveScopedCompanyIds(user, invoice.company_id);
+
+      if (user.role === 'company_user' && !['pronta_entrada', 'entrada_realizada'].includes(invoice.status)) {
+        return sendJson(res, 403, {
+          error: 'Download bloqueado: esta nota está Em Análise no Fiscal e ainda não foi liberada para entrada.',
+        });
+      }
+
+      const compRes = await query('SELECT * FROM companies WHERE id = $1', [invoice.company_id]);
+      const itemsRes = await query(
+        'SELECT * FROM invoice_items WHERE invoice_id = $1 ORDER BY item_number ASC',
+        [invoiceId]
+      );
+
+      const pdfBuffer = generateDanfePdf({
+        invoice,
+        company: compRes.rows[0],
+        items: itemsRes.rows,
+      });
+
+      await logInvoiceAction({
+        invoiceId: invoice.id,
+        companyId: invoice.company_id,
+        actor: user,
+        action: 'PDF_DOWNLOAD',
+        notes: `PDF DANFE baixado por ${user.name}.`,
+      });
+
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="DANFE-${invoice.nfe_number}-${invoice.access_key}.pdf"`,
+        'Content-Length': pdfBuffer.length,
+      });
+      return res.end(pdfBuffer);
+    }
+
+    // ==================== REPORTS & RANKINGS ====================
+    if (pathname === '/api/reports' && method === 'GET') {
+      const companyIds = await resolveScopedCompanyIds(user, urlObj.searchParams.get('company_id'));
+      const from = urlObj.searchParams.get('from');
+      const to = urlObj.searchParams.get('to');
+      const limit = Math.min(100, Math.max(5, Number(urlObj.searchParams.get('limit') || 25)));
+      const report = await getReports({ companyIds, from, to, limit });
+      return sendJson(res, 200, report);
+    }
+
+    // ==================== ADMIN AUDIT & MANUALS ====================
+    if (pathname === '/api/admin/audit-logs' && method === 'GET') {
+      requireRole(user, ['admin']);
+      const logs = await query(
+        'SELECT * FROM system_audit_logs ORDER BY created_at DESC LIMIT 150'
+      );
+      return sendJson(res, 200, { logs: logs.rows });
+    }
+
+    if (pathname === '/api/manuals' && method === 'GET') {
+      const manualsDir = path.join(__dirname, '..', '..', 'docs');
+      const files = [
+        { id: 'operacao', title: 'Manual de Operação e Utilização', file: 'MANUAL_OPERACAO_E_UTILIZACAO.md' },
+        { id: 'usuario', title: 'Manual do Usuário (Empresa)', file: 'MANUAL_USUARIO.md' },
+        { id: 'contador', title: 'Manual do Contador', file: 'MANUAL_CONTADOR.md' },
+        { id: 'administrador', title: 'Manual do Administrador', file: 'MANUAL_ADMINISTRADOR.md' },
+      ];
+      const payload = files.map((m) => {
+        const full = path.join(manualsDir, m.file);
+        const content = fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : 'Documento em elaboração.';
+        return { ...m, content };
+      });
+      return sendJson(res, 200, { manuals: payload });
+    }
+
+    return sendJson(res, 404, { error: 'Rota API não encontrada.' });
+  } catch (err) {
+    return sendError(res, err);
+  }
+}
+
+function sanitizeCompany(c) {
+  return {
+    id: c.id,
+    cnpj: c.cnpj,
+    razao_social: c.razao_social,
+    nome_fantasia: c.nome_fantasia,
+    ie: c.ie,
+    uf: c.uf,
+    crt: c.crt,
+    sefaz_env: c.sefaz_env,
+    has_certificate: Boolean(c.cert_pfx_enc),
+    cert_subject: c.cert_subject,
+    cert_valid_until: c.cert_valid_until,
+    last_nsu: c.last_nsu,
+    max_nsu: c.max_nsu,
+    last_sync_at: c.last_sync_at,
+    erp_webhook_url: c.erp_webhook_url,
+    active: c.active,
+    created_at: c.created_at,
+  };
+}
+
+async function getAccessibleCompaniesPayload(user) {
+  let rows;
+  if (user.role === 'admin') {
+    const r = await query('SELECT * FROM companies WHERE active = TRUE ORDER BY id ASC');
+    rows = r.rows;
+  } else {
+    const r = await query(
+      `SELECT c.*, uca.access_level
+       FROM companies c
+       JOIN user_company_access uca ON uca.company_id = c.id
+       WHERE uca.user_id = $1 AND c.active = TRUE
+       ORDER BY c.id ASC`,
+      [user.id]
+    );
+    rows = r.rows;
+  }
+  return rows.map((c) => ({ ...sanitizeCompany(c), access_level: c.access_level || 'manage' }));
+}
+
+module.exports = {
+  handleApi,
+};

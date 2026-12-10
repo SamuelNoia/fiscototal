@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FiscoTotal — Captura, Auditoria Fiscal e Kanban de NF-e</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- LOGIN VIEW -->
+  <div id="login-view" class="login-wrapper hidden">
+    <div class="login-card">
+      <div class="brand-lockup">
+        <div class="brand-icon">FT</div>
+        <div>
+          <h1>FiscoTotal</h1>
+          <p>Inteligência Fiscal, Captura NF-e e Integração ERP</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="stack-md">
+        <div class="field">
+          <label for="login-email">E-mail corporativo</label>
+          <input id="login-email" type="email" required placeholder="seu@email.com.br" />
+        </div>
+        <div class="field">
+          <label for="login-password">Senha</label>
+          <input id="login-password" type="password" required placeholder="••••••••" />
+        </div>
+        <div id="login-error" class="alert alert-danger hidden"></div>
+        <button type="submit" class="btn btn-primary btn-block">Entrar na Plataforma</button>
+      </form>
+
+      <div class="demo-box">
+        <div class="demo-title">Acessos rápidos de demonstração</div>
+        <div class="demo-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-demo-email="contador@fiscototal.com.br" data-demo-pass="Contador@123">Contador</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-demo-email="operador@empresa.com.br" data-demo-pass="Usuario@123">Usuário Empresa</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-demo-email="admin@fiscototal.com.br" data-demo-pass="Admin@123">Administrador</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- APP SHELL -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-icon">FT</div>
+        <div>
+          <div class="brand-name">FiscoTotal</div>
+          <div class="brand-sub">Auditoria &amp; NF-e</div>
+        </div>
+      </div>
+
+      <nav id="sidebar-nav" class="sidebar-nav"></nav>
+
+      <div class="sidebar-footer">
+        <div class="user-chip">
+          <div id="user-avatar" class="avatar">U</div>
+          <div class="user-meta">
+            <div id="user-name" class="user-name">-</div>
+            <div id="user-role" class="user-role">-</div>
+          </div>
+        </div>
+        <button id="logout-btn" class="btn btn-ghost btn-sm btn-block">Sair</button>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div>
+          <h2 id="page-title">Painel Operacional</h2>
+          <p id="page-subtitle" class="muted-sm">Monitoramento de notas fiscais emitidas contra seus CNPJs</p>
+        </div>
+        <div class="topbar-controls">
+          <div class="company-picker">
+            <label for="company-filter">Empresa (CNPJ)</label>
+            <select id="company-filter"></select>
+          </div>
+          <button id="refresh-btn" class="btn btn-outline btn-sm" title="Atualizar dados">Atualizar</button>
+        </div>
+      </header>
+
+      <main id="main-content" class="content-area"></main>
+    </div>
+  </div>
+
+  <!-- MODAL ROOT -->
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div id="modal-container" class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Detalhes</h3>
+        <button id="modal-close" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
