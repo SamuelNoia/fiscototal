@@ -1,0 +1,71 @@
+name: fiscototal
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: fiscototal-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PGUSER:-fiscototal}
+      POSTGRES_PASSWORD: ${PGPASSWORD:-fiscototal_secret}
+      POSTGRES_DB: ${PGDATABASE:-fiscototal}
+    volumes:
+      - fiscototal_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PGUSER:-fiscototal} -d ${PGDATABASE:-fiscototal}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    image: ghcr.io/samuelnoia/fiscototal:latest
+    container_name: fiscototal-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${PGUSER:-fiscototal}
+      PGPASSWORD: ${PGPASSWORD:-fiscototal_secret}
+      PGDATABASE: ${PGDATABASE:-fiscototal}
+      SESSION_SECRET: ${SESSION_SECRET:-fiscototal_prod_session_secret_change_me_2026}
+      CERT_ENCRYPTION_KEY: ${CERT_ENCRYPTION_KEY:-fiscototal_32byte_aes_key_change_me_26}
+      SEFAZ_AUTO_SYNC_MINUTES: ${SEFAZ_AUTO_SYNC_MINUTES:-120}
+    ports:
+      - "${PORT:-3000}:3000"
+    x-casaos:
+      envs:
+        - container: SEFAZ_AUTO_SYNC_MINUTES
+          description:
+            en_us: SEFAZ automatic polling interval in minutes
+            pt_br: Intervalo de busca automática na SEFAZ (minutos)
+      ports:
+        - container: "3000"
+          description:
+            en_us: FiscoTotal Web UI
+            pt_br: Interface Web FiscoTotal
+
+volumes:
+  fiscototal_pgdata:
+
+x-casaos:
+  architectures:
+    - amd64
+    - arm64
+  main: app
+  title:
+    en_us: FiscoTotal
+    pt_br: FiscoTotal
+  tagline:
+    en_us: NF-e capture, fiscal rules & Kanban with PostgreSQL
+    pt_br: Captura NF-e, auditoria fiscal, Kanban e PostgreSQL
+  icon: https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/public/logo.svg
+  port_map: "3000"
+  index: /
+  scheme: http
+  category: Finance
+  author: SamuelNoia

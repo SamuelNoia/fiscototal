@@ -271,22 +271,22 @@ async function renderDashboard() {
   const main = document.getElementById('main-content');
   main.innerHTML = `
     <div class="kpi-grid">
-      <div class="kpi-card">
+      <div class="kpi-card kpi-clickable active" data-kpi-filter="all" title="Mostrar todas as NF-es">
         <div class="kpi-label">NF-es Reconhecidas</div>
         <div class="kpi-value">${k.total_invoices}</div>
         <div class="kpi-sub">Total monitorado: ${fmtMoney(k.total_value)}</div>
       </div>
-      <div class="kpi-card">
+      <div class="kpi-card kpi-clickable" data-kpi-filter="fiscal_pending" title="Filtrar notas em Divergência / Em Análise no Fiscal">
         <div class="kpi-label">${isAccountant ? 'Divergências / Análise' : 'Em Análise no Fiscal'}</div>
         <div class="kpi-value" style="color: var(--warning)">${fiscalPendingCount}</div>
         <div class="kpi-sub">Aguardando conferência contábil</div>
       </div>
-      <div class="kpi-card">
+      <div class="kpi-card kpi-clickable" data-kpi-filter="pronta_entrada" title="Filtrar notas Prontas para Entrada">
         <div class="kpi-label">Prontas para Entrada</div>
         <div class="kpi-value" style="color: var(--success)">${k.pronta_entrada}</div>
         <div class="kpi-sub">XML e PDF liberados para download</div>
       </div>
-      <div class="kpi-card">
+      <div class="kpi-card kpi-clickable" data-kpi-filter="entrada_realizada" title="Filtrar notas com Entrada Realizada">
         <div class="kpi-label">Entradas Realizadas</div>
         <div class="kpi-value" style="color: var(--info)">${k.entrada_realizada}</div>
         <div class="kpi-sub">Lançadas no sistema interno</div>
@@ -413,8 +413,27 @@ async function renderDashboard() {
     });
   };
 
+  const syncKpiActive = () => {
+    const st = document.getElementById('inv-status-filter').value;
+    main.querySelectorAll('[data-kpi-filter]').forEach((card) => {
+      card.classList.toggle('active', card.dataset.kpiFilter === st);
+    });
+  };
+
+  main.querySelectorAll('[data-kpi-filter]').forEach((card) => {
+    card.addEventListener('click', () => {
+      document.getElementById('inv-status-filter').value = card.dataset.kpiFilter;
+      syncKpiActive();
+      paintTable();
+    });
+  });
+
   document.getElementById('inv-search').addEventListener('input', paintTable);
-  document.getElementById('inv-status-filter').addEventListener('change', paintTable);
+  document.getElementById('inv-status-filter').addEventListener('change', () => {
+    syncKpiActive();
+    paintTable();
+  });
+  syncKpiActive();
   paintTable();
 }
 

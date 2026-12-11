@@ -59,9 +59,80 @@ flowchart LR
 
 ---
 
-## Executando com Docker
+## Instalação, Atualização e Remoção
 
-### 1. Subindo via Docker Compose (Aplicação + PostgreSQL)
+Consulte também o guia detalhado: [Guia de Instalação e Manutenção](docs/INSTALACAO_E_MANUTENCAO.md).
+
+### 1. Linux Puro (Sem Docker — systemd + Node 22 + PostgreSQL)
+
+- **Instalar:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/scripts/linux/install-native.sh | sudo bash
+```
+- **Atualizar** *(com backup automático do PostgreSQL)*:
+```bash
+curl -fsSL https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/scripts/linux/update-native.sh | sudo bash
+```
+- **Deletar / Desinstalar** *(adicione `--purge-db` para apagar também o banco)*:
+```bash
+curl -fsSL https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/scripts/linux/uninstall-native.sh | sudo bash
+```
+
+---
+
+### 2. Linux com Docker
+
+- **Instalar:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/scripts/linux/install-docker.sh | sudo bash
+```
+- **Atualizar** *(backup + pull da imagem no GHCR + recriação)*:
+```bash
+curl -fsSL https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/scripts/linux/update-docker.sh | sudo bash
+```
+- **Deletar / Desinstalar** *(adicione `--purge-data` para apagar também o volume do banco)*:
+```bash
+curl -fsSL https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/scripts/linux/uninstall-docker.sh | sudo bash
+```
+
+---
+
+### 3. ZimaOS / CasaOS / Portainer (Arquivo YAML)
+
+Utilize o arquivo pronto sem dependência de build local: [`deploy/portainer-zimaos-stack.yml`](deploy/portainer-zimaos-stack.yml)
+
+- **Instalar**:
+  - **ZimaOS / CasaOS**: *App Store → Import / Custom Install* e cole o conteúdo de `deploy/portainer-zimaos-stack.yml`.
+  - **Portainer**: *Stacks → Add stack*, cole `deploy/portainer-zimaos-stack.yml` e clique em **Deploy the stack**.
+- **Atualizar**:
+  - **ZimaOS / CasaOS**: menu do app → *Update* (baixa a nova `ghcr.io/samuelnoia/fiscototal:latest`).
+  - **Portainer**: *Stacks → fiscototal → Editor → Update the stack* com **Re-pull image and redeploy** marcado.
+- **Deletar**:
+  - **ZimaOS / CasaOS**: menu do app → *Uninstall*.
+  - **Portainer**: *Stacks → fiscototal → Delete this stack* (e remova o volume `fiscototal_pgdata` caso queira apagar os dados).
+
+---
+
+### 4. Windows com Docker (PowerShell)
+
+Pré-requisito: **Docker Desktop** aberto e ativo.
+
+- **Instalar:**
+```powershell
+irm https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/scripts/windows/install-docker.ps1 | iex
+```
+- **Atualizar:**
+```powershell
+irm https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/scripts/windows/update-docker.ps1 | iex
+```
+- **Deletar / Desinstalar** *(ou `.\scripts\windows\uninstall-docker.ps1 -PurgeData` para apagar também o banco)*:
+```powershell
+irm https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/scripts/windows/uninstall-docker.ps1 | iex
+```
+
+---
+
+### 5. Execução Local a partir do Código-Fonte (Docker Compose)
 
 ```bash
 cp .env.example .env
@@ -70,24 +141,16 @@ docker compose up -d --build
 
 Acesse: **http://localhost:3000**
 
-### 2. Usando a Imagem Publicada no GitHub Container Registry (GHCR)
-
-```bash
-docker pull ghcr.io/samuelnoia/fiscototal:latest
-```
-
 ---
 
-## Credenciais Iniciais de Demonstração
+## Credenciais Iniciais
 
-Na primeira inicialização com banco vazio, o FiscoTotal cria automaticamente usuários e empresas de demonstração:
+Na primeira inicialização com banco vazio, o FiscoTotal cria apenas as duas contas iniciais de acesso (sem dados fictícios de empresas ou notas):
 
 | Perfil | E-mail | Senha | Acesso |
 | :--- | :--- | :--- | :--- |
 | **Administrador** | `admin@fiscototal.com.br` | `Admin@123` | Visão global e auditoria |
-| **Contador** | `contador@fiscototal.com.br` | `Contador@123` | Gestão fiscal, regras, empresas e usuários |
-| **Usuário Empresa (Multi-CNPJ)** | `operador@empresa.com.br` | `Usuario@123` | 2 empresas atribuídas pelo contador |
-| **Usuário Empresa (1 CNPJ)** | `almoxarife@alpha.com.br` | `Usuario@123` | Apenas Alpha Distribuidora |
+| **Contador** | `contador@fiscototal.com.br` | `Contador@123` | Cadastro de empresas, regras, usuários e Kanban |
 
 > **Importante:** Altere as senhas e as chaves `SESSION_SECRET` / `CERT_ENCRYPTION_KEY` antes de publicar em produção.
 
@@ -95,6 +158,7 @@ Na primeira inicialização com banco vazio, o FiscoTotal cria automaticamente u
 
 ## Documentação e Manuais
 
+- [Guia de Instalação, Atualização e Remoção](docs/INSTALACAO_E_MANUTENCAO.md)
 - [Arquitetura e Referência da API](docs/ARQUITETURA_E_API.md)
 - [Manual de Operação e Utilização](docs/MANUAL_OPERACAO_E_UTILIZACAO.md)
 - [Manual do Usuário (Operação Interna)](docs/MANUAL_USUARIO.md)
