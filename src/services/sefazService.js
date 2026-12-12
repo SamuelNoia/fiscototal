@@ -47,7 +47,14 @@ function buildConsChNFeSoap({ cUFAutor, tpAmb, cnpj, accessKey }) {
   );
 }
 
-async function sendSoapRequest({ host, path, soapBody, pfxBuffer, passphrase }) {
+async function sendSoapRequest({
+  host,
+  path,
+  soapBody,
+  pfxBuffer,
+  passphrase,
+  soapAction = 'http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse',
+}) {
   const parsedCert = parsePfxBuffer(pfxBuffer, passphrase);
   const caList = await getSefazCaList(host);
 
@@ -67,7 +74,7 @@ async function sendSoapRequest({ host, path, soapBody, pfxBuffer, passphrase }) 
         rejectUnauthorized: true,
         timeout: 25000,
         headers: {
-          'Content-Type': 'application/soap+xml; charset=utf-8; action="http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe/nfeDistDFeInteresse"',
+          'Content-Type': `application/soap+xml; charset=utf-8; action="${soapAction}"`,
           'Content-Length': Buffer.byteLength(soapBody, 'utf8'),
         },
       },
@@ -475,9 +482,217 @@ async function fetchInvoiceByAccessKey({ company, accessKey, actor }) {
   return { ok: true, cStat, xMotivo, docsFound, importedCount, message };
 }
 
+function extractLeafCertBase64(certPem, keyPem) {
+  const blocks = String(certPem || '').match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g) || [];
+  let chosen = blocks[0] || '';
+  if (blocks.length > 1 && keyPem && typeof crypto.X509Certificate === 'function') {
+    try {
+      const priv = crypto.createPrivateKey(keyPem);
+      const match = blocks.find((pem) => {
+        try {
+          return new crypto.X509Certificate(pem).checkPrivateKey(priv);
+        } catch {
+          return false;
+        }
+      });
+      if (match) chosen = match;
+    } catch {
+      // keep first certificate
+    }
+  }
+  return chosen.replace(/-----BEGIN CERTIFICATE-----/g, '').replace(/-----END CERTIFICATE-----/g, '').replace(/\s+/g, '');
+}
+
+function buildSignedEventoSignature({ canonicalInfXml, refUri, certPem, keyPem }) {
+  const digest = crypto.createHash('sha1').update(canonicalInfXml, 'utf8').digest('base64');
+  const signedInfoBody =
+    '<CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"></CanonicalizationMethod>' +
+    '<SignatureMethod Algorithm="http://www.w3.org/2000/09/xmldsig#rsa-sha1"></SignatureMethod>' +
+    `<Reference URI="#${refUri}">` +
+    '<Transforms>' +
+    '<Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"></Transform>' +
+    '<Transform Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"></Transform>' +
+    '</Transforms>' +
+    '<DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"></DigestMethod>' +
+    `<DigestValue>${digest}</DigestValue>` +
+    '</Reference>';
+
+  const canonicalSignedInfo = `<SignedInfo xmlns="http://www.w3.org/2000/09/xmldsig#">${signedInfoBody}</SignedInfo>`;
+  const signer = crypto.createSign('RSA-SHA1');
+  signer.update(canonicalSignedInfo, 'utf8');
+  const signatureValue = signer.sign(keyPem, 'base64');
+  const x509Base64 = extractLeafCertBase64(certPem, keyPem);
+
+  return (
+    '<Signature xmlns="http://www.w3.org/2000/09/xmldsig#">' +
+    `<SignedInfo>${signedInfoBody}</SignedInfo>` +
+    `<SignatureValue>${signatureValue}</SignatureValue>` +
+    `<KeyInfo><X509Data><X509Certificate>${x509Base64}</X509Certificate></X509Data></KeyInfo>` +
+    '</Signature>'
+  );
+}
+
+function formatSefazDhEvento(date = new Date()) {
+  const brMs = date.getTime() - 3 * 60 * 60 * 1000;
+  return `${new Date(brMs).toISOString().slice(0, 19)}-03:00`;
+}
+
+function buildCienciaEnvEventoXml({ tpAmb, cnpj, accessKey, certPem, keyPem, dhEvento }) {
+  const cleanKey = cleanDigits(accessKey);
+  const cleanCnpj = cleanDigits(cnpj);
+  const eventId = `ID210210${cleanKey}01`;
+  const ts = dhEvento || formatSefazDhEvento();
+  const idLote = String(Date.now()).slice(-15);
+
+  const infContent =
+    '<cOrgao>91</cOrgao>' +
+    `<tpAmb>${tpAmb}</tpAmb>` +
+    `<CNPJ>${cleanCnpj}</CNPJ>` +
+    `<chNFe>${cleanKey}</chNFe>` +
+    `<dhEvento>${ts}</dhEvento>` +
+    '<tpEvento>210210</tpEvento>' +
+    '<nSeqEvento>1</nSeqEvento>' +
+    '<verEvento>1.00</verEvento>' +
+    '<detEvento versao="1.00"><descEvento>Ciencia da Operacao</descEvento></detEvento>';
+
+  // C14N herda xmlns do elemento <evento> com namespace antes de Id
+  const canonicalInfXml = `<infEvento xmlns="http://www.portalfiscal.inf.br/nfe" Id="${eventId}">${infContent}</infEvento>`;
+  const signatureXml = buildSignedEventoSignature({
+    canonicalInfXml,
+    refUri: eventId,
+    certPem,
+    keyPem,
+  });
+
+  return (
+    `<envEvento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00">` +
+    `<idLote>${idLote}</idLote>` +
+    `<evento xmlns="http://www.portalfiscal.inf.br/nfe" versao="1.00">` +
+    `<infEvento Id="${eventId}">${infContent}</infEvento>` +
+    signatureXml +
+    '</evento>' +
+    '</envEvento>'
+  );
+}
+
+async function manifestCiencia({ company, accessKey, invoiceId, actor }) {
+  const cleanKey = cleanDigits(accessKey);
+  if (cleanKey.length !== 44) {
+    throw Object.assign(new Error('Chave de acesso deve conter exatamente 44 dígitos.'), { statusCode: 400 });
+  }
+  if (!company.cert_pfx_enc || !company.cert_password_enc) {
+    return {
+      ok: false,
+      requires_certificate: true,
+      message: 'Certificado Digital A1 (.pfx) não configurado para esta empresa.',
+    };
+  }
+
+  const pfxBuffer = decryptBuffer(company.cert_pfx_enc);
+  const passphrase = decryptBuffer(company.cert_password_enc).toString('utf8');
+  const parsedCert = parsePfxBuffer(pfxBuffer, passphrase);
+  if (parsedCert.fallbackPfx || !parsedCert.certPem || !parsedCert.keyPem) {
+    throw Object.assign(
+      new Error('OpenSSL não conseguiu extrair chave privada e certificado para assinar o evento XML.'),
+      { statusCode: 500 }
+    );
+  }
+
+  const tpAmb = company.sefaz_env === 'producao' ? '1' : '2';
+  const envEventoXml = buildCienciaEnvEventoXml({
+    tpAmb,
+    cnpj: company.cnpj,
+    accessKey: cleanKey,
+    certPem: parsedCert.certPem,
+    keyPem: parsedCert.keyPem,
+  });
+
+  const soapBody =
+    '<?xml version="1.0" encoding="utf-8"?>' +
+    '<soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">' +
+    '<soap12:Body>' +
+    '<nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4">' +
+    envEventoXml +
+    '</nfeDadosMsg>' +
+    '</soap12:Body>' +
+    '</soap12:Envelope>';
+
+  const host = company.sefaz_env === 'producao'
+    ? 'www.nfe.fazenda.gov.br'
+    : 'hom1.nfe.fazenda.gov.br';
+  const path = '/NFeRecepcaoEvento4/NFeRecepcaoEvento4.asmx';
+
+  const response = await sendSoapRequest({
+    host,
+    path,
+    soapBody,
+    pfxBuffer,
+    passphrase,
+    soapAction: 'http://www.portalfiscal.inf.br/nfe/wsdl/NFeRecepcaoEvento4/nfeRecepcaoEvento',
+  });
+
+  const parsed = parseXml(response.body);
+  const env = parsed.Envelope || parsed;
+  const body = env.Body || env;
+  const resp = body.nfeResultMsg || body.nfeRecepcaoEventoNFResult || body.nfeRecepcaoEventoResult || body;
+  const retEnv = resp.retEnvEvento || resp;
+  const retEvento = Array.isArray(retEnv.retEvento) ? retEnv.retEvento[0] : retEnv.retEvento;
+  const infEvento = (retEvento && retEvento.infEvento) || retEnv;
+
+  const cStat = String((infEvento && infEvento.cStat) || retEnv.cStat || '');
+  const xMotivo = String((infEvento && infEvento.xMotivo) || retEnv.xMotivo || '');
+  const nProt = String((infEvento && infEvento.nProt) || '');
+
+  if (!cStat) {
+    throw new Error(`Resposta inesperada da SEFAZ Recepção Evento (HTTP ${response.statusCode}).`);
+  }
+
+  const successCodes = ['135', '136', '573'];
+  const eventOk = successCodes.includes(cStat);
+
+  if (invoiceId) {
+    await query(
+      `INSERT INTO invoice_history (
+        invoice_id, company_id, actor_id, actor_name, actor_role, action, notes
+      ) VALUES ($1, $2, $3, $4, $5, 'SEFAZ_CIENCIA', $6)`,
+      [
+        invoiceId,
+        company.id,
+        actor ? actor.id : null,
+        actor ? actor.name : 'Sistema FiscoTotal',
+        actor ? actor.role : 'system',
+        `Manifestação Ciência da Operação (210210) — cStat ${cStat}: ${xMotivo}${nProt ? ` (Protocolo: ${nProt})` : ''}.`,
+      ]
+    );
+  }
+
+  let fetchResult = null;
+  if (eventOk) {
+    try {
+      fetchResult = await fetchInvoiceByAccessKey({ company, accessKey: cleanKey, actor });
+    } catch (fetchErr) {
+      fetchResult = { ok: false, importedCount: 0, message: fetchErr.message };
+    }
+  }
+
+  return {
+    ok: eventOk,
+    cStat,
+    xMotivo,
+    nProt,
+    upgraded: Boolean(fetchResult && fetchResult.importedCount > 0),
+    fetchResult,
+    message: eventOk
+      ? `Ciência da Operação registrada na SEFAZ (cStat ${cStat}: ${xMotivo})${fetchResult && fetchResult.importedCount > 0 ? ' e XML completo (procNFe) baixado automaticamente!' : '. O XML completo ficará disponível pela SEFAZ na próxima sincronização ou consulta por chave.'}`
+      : `SEFAZ recusou a Manifestação (cStat ${cStat}: ${xMotivo}).`,
+  };
+}
+
 module.exports = {
   syncCompanyWithSefaz,
   fetchInvoiceByAccessKey,
+  manifestCiencia,
+  buildCienciaEnvEventoXml,
   simulateCompanyInvoices,
   makeAccessKey,
 };

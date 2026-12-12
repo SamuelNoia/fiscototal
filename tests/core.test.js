@@ -217,3 +217,132 @@ test('Backup archive parser validates SHA-256 integrity and rejects tampering', 
   const gzBad = zlib.gzipSync(Buffer.from(JSON.stringify(tampered), 'utf8'));
   assert.throws(() => parseBackupBuffer(gzBad), /SHA-256/);
 });
+
+test('Summary resNFe and manual divergence helpers expose explicit reasons', () => {
+  const {
+    isSummaryInvoice,
+    buildSummaryDivergence,
+    buildManualDivergence,
+    formatDivergenceReasons,
+  } = require('../src/services/invoiceService');
+
+  assert.equal(isSummaryInvoice({ original_snapshot: { nature_op: 'RESUMO_SEFAZ' } }), true);
+  assert.equal(isSummaryInvoice({ original_snapshot: { nature_op: 'VENDA' } }), false);
+
+  const sumDiv = buildSummaryDivergence();
+  assert.equal(sumDiv.rule_type, 'sefaz_summary');
+  assert.equal(sumDiv.rule_name.includes('resNFe'), true);
+
+  const manDiv = buildManualDivergence('Conferir alíquota interestadual de ICMS');
+  assert.equal(manDiv.rule_type, 'manual_analysis');
+  assert.equal(manDiv.message, 'Conferir alíquota interestadual de ICMS');
+
+  const formatted = formatDivergenceReasons([sumDiv, manDiv]);
+  assert.equal(formatted.includes('Resumo SEFAZ (resNFe)'), true);
+  assert.equal(formatted.includes('Conferir alíquota interestadual de ICMS'), true);
+});
+
+test('SEFAZ Ciencia (210210) builder generates valid enveloped RSA-SHA1 XMLDSig', () => {
+  const crypto = require('crypto');
+  const { buildCienciaEnvEventoXml } = require('../src/services/sefazService');
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const fakeCertPem = '-----BEGIN CERTIFICATE-----\nTUlJRkZBS0VDRVJU\n-----END CERTIFICATE-----';
+
+  const xml = buildCienciaEnvEventoXml({
+    tpAmb: '1',
+    cnpj: '25.163.870/0001-02',
+    accessKey: '15261208605022000197550020000026611370259814',
+    certPem: fakeCertPem,
+    keyPem: privateKey,
+    dhEvento: '2026-12-12T12:00:00-03:00',
+  });
+
+  assert.equal(xml.includes('<tpEvento>210210</tpEvento>'), true);
+  assert.equal(xml.includes('<cOrgao>91</cOrgao>'), true);
+  assert.equal(xml.includes('<descEvento>Ciencia da Operacao</descEvento>'), true);
+
+  const sigInfoMatch = xml.match(/<SignedInfo>([\s\S]*?)<\/SignedInfo>/);
+  const sigValMatch = xml.match(/<SignatureValue>([^<]+)<\/SignatureValue>/);
+  assert.ok(sigInfoMatch && sigValMatch);
+
+  const canonicalSignedInfo = `<SignedInfo xmlns="http://www.w3.org/2000/09/xmldsig#">${sigInfoMatch[1]}</SignedInfo>`;
+  const verifier = crypto.createVerify('RSA-SHA1');
+  verifier.update(canonicalSignedInfo, 'utf8');
+  assert.equal(verifier.verify(publicKey, sigValMatch[1], 'base64'), true);
+});
+
+test('Rule engine audits ST purchase/sale, cClassTrib, and IBS/CBS against company NCM catalog', () => {
+  const { evaluateBusinessRules } = require('../src/services/ruleEngine');
+
+  const catalog = [
+    {
+      ncm: '22021000',
+      c_class_trib: '000001',
+      st_purchase_expected: true,
+      st_sale_expected: true,
+      ibs_rate: 10,
+      cbs_rate: 5,
+    },
+  ];
+
+  // Purchase without ST when catalog expects ST
+  const buyNoSt = evaluateBusinessRules(
+    [],
+    { operation_type: 'entrada', total_value: 1000 },
+    [
+      {
+        item_number: 1,
+        description: 'Refrigerante Lata',
+        ncm: '22021000',
+        cst_csosn: '000',
+        icms_st_value: 0,
+        c_class_trib: '000002',
+        ibscbs_bc: 1000,
+        ibs_value: 50, // expected 100
+        cbs_value: 50,
+      },
+    ],
+    { ncmCatalog: catalog }
+  );
+  assert.equal(buyNoSt.hasDivergence, true);
+  assert.equal(buyNoSt.divergences.some((d) => d.rule_type === 'st_audit' && d.message.includes('compra')), true);
+  assert.equal(buyNoSt.divergences.some((d) => d.rule_type === 'classtrib_required'), true);
+  assert.equal(buyNoSt.divergences.some((d) => d.rule_type === 'ibs_cbs_consistency'), true);
+
+  // Sale without ST when catalog expects ST
+  const saleNoSt = evaluateBusinessRules(
+    [],
+    { operation_type: 'saida', total_value: 500 },
+    [{ item_number: 1, description: 'Refrigerante Lata', ncm: '22021000', cst_csosn: '102', icms_st_value: 0, c_class_trib: '000001' }],
+    { ncmCatalog: catalog }
+  );
+  assert.equal(saleNoSt.hasDivergence, true);
+  assert.equal(saleNoSt.divergences.some((d) => d.rule_type === 'st_audit' && d.message.includes('venda')), true);
+
+  // Clean purchase with ST (CST 060) and matching cClassTrib/IBS/CBS
+  const cleanBuy = evaluateBusinessRules(
+    [],
+    { operation_type: 'entrada', total_value: 1000 },
+    [
+      {
+        item_number: 1,
+        description: 'Refrigerante Lata',
+        ncm: '22021000',
+        cst_csosn: '060',
+        icms_st_value: 0,
+        c_class_trib: '000001',
+        ibscbs_bc: 1000,
+        ibs_value: 100,
+        cbs_value: 50,
+      },
+    ],
+    { ncmCatalog: catalog }
+  );
+  assert.equal(cleanBuy.hasDivergence, false);
+  assert.equal(cleanBuy.divergences.length, 0);
+});

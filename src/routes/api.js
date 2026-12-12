@@ -28,7 +28,7 @@ const {
   registerErpEntry,
   logInvoiceAction,
 } = require('../services/invoiceService');
-const { syncCompanyWithSefaz, fetchInvoiceByAccessKey, simulateCompanyInvoices } = require('../services/sefazService');
+const { syncCompanyWithSefaz, fetchInvoiceByAccessKey, manifestCiencia, simulateCompanyInvoices } = require('../services/sefazService');
 const { getReports } = require('../services/reportService');
 const {
   getBackupStats,
@@ -51,6 +51,61 @@ async function getUserCompanyIds(user) {
     [user.id]
   );
   return res.rows.map((r) => r.company_id);
+}
+
+function assertValidAssignedCompanies(actor, actorCompanyIds, requestedIds) {
+  if (actor.role !== 'accountant') return;
+  for (const cid of requestedIds) {
+    if (!actorCompanyIds.includes(cid)) {
+      throw Object.assign(
+        new Error(`Acesso negado ao CNPJ/empresa ID ${cid}: o contador só pode liberar CNPJs aos quais ele próprio possui acesso.`),
+        { statusCode: 403 }
+      );
+    }
+  }
+}
+
+async function assertCanManageTargetUser(actor, actorCompanyIds, targetUser, actionLabel) {
+  if (actor.role !== 'accountant') return;
+  if (targetUser.role !== 'company_user') {
+    throw Object.assign(
+      new Error(`Contadores só podem ${actionLabel} usuários operacionais da empresa (company_user).`),
+      { statusCode: 403 }
+    );
+  }
+  if (targetUser.created_by === actor.id) return;
+  const overlapRes = await query(
+    'SELECT 1 FROM user_company_access WHERE user_id = $1 AND company_id = ANY($2::int[]) LIMIT 1',
+    [targetUser.id, actorCompanyIds.length ? actorCompanyIds : [-1]]
+  );
+  if (overlapRes.rows.length === 0) {
+    throw Object.assign(
+      new Error('Você não possui acesso aos CNPJs vinculados a este usuário.'),
+      { statusCode: 403 }
+    );
+  }
+}
+
+async function replaceUserCompanyAccess(client, { actor, targetUserId, targetRole, requestedIds, actorCompanyIds }) {
+  if (actor.role === 'admin') {
+    await client.query('DELETE FROM user_company_access WHERE user_id = $1', [targetUserId]);
+  } else {
+    // Contador gerencia apenas vínculos das empresas às quais ele possui acesso
+    await client.query(
+      'DELETE FROM user_company_access WHERE user_id = $1 AND company_id = ANY($2::int[])',
+      [targetUserId, actorCompanyIds.length ? actorCompanyIds : [-1]]
+    );
+  }
+  if (targetRole === 'admin') return;
+  const level = targetRole === 'accountant' ? 'manage' : 'operate';
+  for (const cid of requestedIds) {
+    await client.query(
+      `INSERT INTO user_company_access (user_id, company_id, granted_by, access_level)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id, company_id) DO UPDATE SET granted_by = EXCLUDED.granted_by`,
+      [targetUserId, cid, actor.id, level]
+    );
+  }
 }
 
 async function resolveScopedCompanyIds(user, requestedCompanyId) {
@@ -251,8 +306,11 @@ async function handleApi(req, res) {
 
         const cRes = await client.query(
           `INSERT INTO companies (
-            cnpj, razao_social, nome_fantasia, ie, uf, crt, sefaz_env, erp_webhook_url, erp_api_key, created_by
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+            cnpj, razao_social, nome_fantasia, ie, uf, crt, sefaz_env, erp_webhook_url, erp_api_key,
+            tax_regime, cnae_principal, st_regime, ibs_cbs_regime,
+            credit_icms_enabled, credit_pis_cofins_enabled, credit_ibs_cbs_enabled, fiscal_profile_notes,
+            created_by
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) RETURNING *`,
           [
             cnpj,
             body.razao_social.trim(),
@@ -263,6 +321,14 @@ async function handleApi(req, res) {
             body.sefaz_env === 'producao' ? 'producao' : 'homologacao',
             body.erp_webhook_url || null,
             body.erp_api_key || null,
+            body.tax_regime || 'lucro_real',
+            body.cnae_principal || null,
+            body.st_regime || 'padrao',
+            body.ibs_cbs_regime || 'transicao',
+            body.credit_icms_enabled !== false,
+            body.credit_pis_cofins_enabled !== false,
+            body.credit_ibs_cbs_enabled !== false,
+            body.fiscal_profile_notes || null,
             user.id,
           ]
         );
@@ -296,24 +362,119 @@ async function handleApi(req, res) {
              nome_fantasia = COALESCE($2, nome_fantasia),
              ie = COALESCE($3, ie),
              uf = COALESCE($4, uf),
-             sefaz_env = COALESCE($5, sefaz_env),
-             erp_webhook_url = $6,
-             erp_api_key = $7,
+             crt = COALESCE($5, crt),
+             sefaz_env = COALESCE($6, sefaz_env),
+             erp_webhook_url = $7,
+             erp_api_key = $8,
+             tax_regime = COALESCE($9, tax_regime),
+             cnae_principal = COALESCE($10, cnae_principal),
+             st_regime = COALESCE($11, st_regime),
+             ibs_cbs_regime = COALESCE($12, ibs_cbs_regime),
+             credit_icms_enabled = COALESCE($13, credit_icms_enabled),
+             credit_pis_cofins_enabled = COALESCE($14, credit_pis_cofins_enabled),
+             credit_ibs_cbs_enabled = COALESCE($15, credit_ibs_cbs_enabled),
+             fiscal_profile_notes = COALESCE($16, fiscal_profile_notes),
              updated_at = NOW()
-         WHERE id = $8 RETURNING *`,
+         WHERE id = $17 RETURNING *`,
         [
           body.razao_social || null,
           body.nome_fantasia || null,
           body.ie !== undefined ? body.ie : null,
           body.uf ? body.uf.toUpperCase().slice(0, 2) : null,
+          body.crt ? String(body.crt) : null,
           body.sefaz_env || null,
           body.erp_webhook_url || null,
           body.erp_api_key || null,
+          body.tax_regime || null,
+          body.cnae_principal !== undefined ? body.cnae_principal : null,
+          body.st_regime || null,
+          body.ibs_cbs_regime || null,
+          typeof body.credit_icms_enabled === 'boolean' ? body.credit_icms_enabled : null,
+          typeof body.credit_pis_cofins_enabled === 'boolean' ? body.credit_pis_cofins_enabled : null,
+          typeof body.credit_ibs_cbs_enabled === 'boolean' ? body.credit_ibs_cbs_enabled : null,
+          body.fiscal_profile_notes !== undefined ? body.fiscal_profile_notes : null,
           companyId,
         ]
       );
       await writeSystemAudit(user, 'COMPANY_UPDATED', 'company', companyId, { uf: upd.rows[0].uf });
       return sendJson(res, 200, { company: sanitizeCompany(upd.rows[0]) });
+    }
+
+    // ==================== COMPANY NCM / CLASSTRIB / ST CATALOG ====================
+    const catalogMatch = pathname.match(/^\/api\/companies\/(\d+)\/ncm-catalog$/);
+    if (catalogMatch && method === 'GET') {
+      const companyId = Number(catalogMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const r = await query(
+        'SELECT * FROM company_ncm_catalog WHERE company_id = $1 AND active = TRUE ORDER BY ncm ASC',
+        [companyId]
+      );
+      return sendJson(res, 200, { items: r.rows });
+    }
+
+    if (catalogMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(catalogMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+      const ncm = cleanDigits(body.ncm);
+      if (!ncm || ncm.length < 2 || ncm.length > 10) {
+        return sendJson(res, 400, { error: 'Informe um NCM válido (2 a 8 dígitos).' });
+      }
+      const r = await query(
+        `INSERT INTO company_ncm_catalog (
+          company_id, ncm, description, cest, c_class_trib,
+          st_purchase_expected, st_sale_expected,
+          expected_cst_csosn_purchase, expected_cst_csosn_sale,
+          ibs_rate, cbs_rate, credit_icms_pct, credit_pis_cofins_pct, notes, created_by
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        ON CONFLICT (company_id, ncm) DO UPDATE SET
+          description = EXCLUDED.description,
+          cest = EXCLUDED.cest,
+          c_class_trib = EXCLUDED.c_class_trib,
+          st_purchase_expected = EXCLUDED.st_purchase_expected,
+          st_sale_expected = EXCLUDED.st_sale_expected,
+          expected_cst_csosn_purchase = EXCLUDED.expected_cst_csosn_purchase,
+          expected_cst_csosn_sale = EXCLUDED.expected_cst_csosn_sale,
+          ibs_rate = EXCLUDED.ibs_rate,
+          cbs_rate = EXCLUDED.cbs_rate,
+          credit_icms_pct = EXCLUDED.credit_icms_pct,
+          credit_pis_cofins_pct = EXCLUDED.credit_pis_cofins_pct,
+          notes = EXCLUDED.notes,
+          active = TRUE,
+          updated_at = NOW()
+        RETURNING *`,
+        [
+          companyId,
+          ncm,
+          body.description ? String(body.description).trim() : null,
+          body.cest ? cleanDigits(body.cest) : null,
+          body.c_class_trib ? String(body.c_class_trib).trim() : null,
+          Boolean(body.st_purchase_expected),
+          Boolean(body.st_sale_expected),
+          body.expected_cst_csosn_purchase ? cleanDigits(body.expected_cst_csosn_purchase) : null,
+          body.expected_cst_csosn_sale ? cleanDigits(body.expected_cst_csosn_sale) : null,
+          Number(body.ibs_rate || 0),
+          Number(body.cbs_rate || 0),
+          Number(body.credit_icms_pct || 0),
+          Number(body.credit_pis_cofins_pct || 0),
+          body.notes ? String(body.notes).trim() : null,
+          user.id,
+        ]
+      );
+      await writeSystemAudit(user, 'NCM_CATALOG_UPSERTED', 'company', companyId, { ncm });
+      return sendJson(res, 201, { item: r.rows[0] });
+    }
+
+    const catalogItemMatch = pathname.match(/^\/api\/companies\/(\d+)\/ncm-catalog\/(\d+)$/);
+    if (catalogItemMatch && method === 'DELETE') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(catalogItemMatch[1]);
+      const entryId = Number(catalogItemMatch[2]);
+      await resolveScopedCompanyIds(user, companyId);
+      await query('DELETE FROM company_ncm_catalog WHERE id = $1 AND company_id = $2', [entryId, companyId]);
+      await writeSystemAudit(user, 'NCM_CATALOG_DELETED', 'company', companyId, { entry_id: entryId });
+      return sendJson(res, 200, { ok: true });
     }
 
     const certMatch = pathname.match(/^\/api\/companies\/(\d+)\/certificate$/);
@@ -517,44 +678,22 @@ async function handleApi(req, res) {
       const requestedIds = Array.isArray(body.company_ids) ? body.company_ids.map(Number).filter(Boolean) : [];
       const actorCompanyIds = await getUserCompanyIds(user);
 
-      const targetRes = await query('SELECT id, role FROM users WHERE id = $1', [targetUserId]);
+      const targetRes = await query('SELECT id, role, created_by FROM users WHERE id = $1', [targetUserId]);
       if (targetRes.rows.length === 0) {
         return sendJson(res, 404, { error: 'Usuário não encontrado.' });
       }
       const targetUser = targetRes.rows[0];
-
-      if (user.role === 'accountant') {
-        if (targetUser.role !== 'company_user') {
-          return sendJson(res, 403, { error: 'Contadores só podem gerenciar acessos de usuários de empresa.' });
-        }
-        for (const cid of requestedIds) {
-          if (!actorCompanyIds.includes(cid)) {
-            return sendJson(res, 403, {
-              error: `Você não pode conceder acesso à empresa ID ${cid} porque não possui acesso a este CNPJ.`,
-            });
-          }
-        }
-      }
+      await assertCanManageTargetUser(user, actorCompanyIds, targetUser, 'gerenciar acessos de');
+      assertValidAssignedCompanies(user, actorCompanyIds, requestedIds);
 
       await withTransaction(async (client) => {
-        if (user.role === 'admin') {
-          await client.query('DELETE FROM user_company_access WHERE user_id = $1', [targetUserId]);
-        } else {
-          // Accountant only manages assignments within the companies the accountant has access to
-          await client.query(
-            'DELETE FROM user_company_access WHERE user_id = $1 AND company_id = ANY($2::int[])',
-            [targetUserId, actorCompanyIds.length ? actorCompanyIds : [-1]]
-          );
-        }
-        const level = targetUser.role === 'accountant' ? 'manage' : 'operate';
-        for (const cid of requestedIds) {
-          await client.query(
-            `INSERT INTO user_company_access (user_id, company_id, granted_by, access_level)
-             VALUES ($1, $2, $3, $4)
-             ON CONFLICT (user_id, company_id) DO UPDATE SET granted_by = EXCLUDED.granted_by`,
-            [targetUserId, cid, user.id, level]
-          );
-        }
+        await replaceUserCompanyAccess(client, {
+          actor: user,
+          targetUserId,
+          targetRole: targetUser.role,
+          requestedIds,
+          actorCompanyIds,
+        });
       });
 
       await writeSystemAudit(user, 'USER_COMPANIES_UPDATED', 'user', targetUserId, { company_ids: requestedIds });
@@ -568,14 +707,167 @@ async function handleApi(req, res) {
       if (targetId === user.id) {
         return sendJson(res, 400, { error: 'Você não pode desativar sua própria conta.' });
       }
-      const tRes = await query('SELECT id, role, active FROM users WHERE id = $1', [targetId]);
+      const tRes = await query('SELECT id, role, active, created_by FROM users WHERE id = $1', [targetId]);
       if (tRes.rows.length === 0) return sendJson(res, 404, { error: 'Usuário não encontrado.' });
-      if (user.role === 'accountant' && tRes.rows[0].role !== 'company_user') {
-        return sendJson(res, 403, { error: 'Contadores só podem ativar/desativar usuários da empresa.' });
-      }
+      const actorCompanyIds = await getUserCompanyIds(user);
+      await assertCanManageTargetUser(user, actorCompanyIds, tRes.rows[0], 'ativar/desativar');
       const upd = await query('UPDATE users SET active = NOT active, updated_at = NOW() WHERE id = $1 RETURNING id, active', [targetId]);
       await writeSystemAudit(user, 'USER_TOGGLED', 'user', targetId, { active: upd.rows[0].active });
       return sendJson(res, 200, upd.rows[0]);
+    }
+
+    const userByIdMatch = pathname.match(/^\/api\/users\/(\d+)$/);
+    if (userByIdMatch && method === 'PUT') {
+      requireRole(user, ['admin', 'accountant']);
+      const targetId = Number(userByIdMatch[1]);
+      const body = await readJson(req);
+      const tRes = await query(
+        'SELECT id, name, email, role, active, created_by FROM users WHERE id = $1',
+        [targetId]
+      );
+      if (tRes.rows.length === 0) return sendJson(res, 404, { error: 'Usuário não encontrado.' });
+      const targetUser = tRes.rows[0];
+      const actorCompanyIds = await getUserCompanyIds(user);
+
+      await assertCanManageTargetUser(user, actorCompanyIds, targetUser, 'editar');
+
+      if (user.role === 'accountant' && body.role && body.role !== 'company_user') {
+        return sendJson(res, 403, { error: 'Contadores não podem alterar o perfil para Administrador ou Contador.' });
+      }
+
+      const nextName = body.name !== undefined ? String(body.name).trim() : targetUser.name;
+      const nextEmail = body.email !== undefined ? String(body.email).trim().toLowerCase() : targetUser.email;
+      const nextRole = user.role === 'admin' && body.role ? String(body.role).trim() : targetUser.role;
+      const nextActive = typeof body.active === 'boolean' ? body.active : targetUser.active;
+
+      if (!nextName || !nextEmail || !nextEmail.includes('@')) {
+        return sendJson(res, 400, { error: 'Nome e e-mail válido são obrigatórios.' });
+      }
+      if (!['admin', 'accountant', 'company_user'].includes(nextRole)) {
+        return sendJson(res, 400, { error: 'Perfil de usuário inválido.' });
+      }
+      if (targetId === user.id && nextRole !== user.role) {
+        return sendJson(res, 400, { error: 'Você não pode alterar seu próprio perfil de acesso.' });
+      }
+      if (targetId === user.id && nextActive === false) {
+        return sendJson(res, 400, { error: 'Você não pode desativar sua própria conta.' });
+      }
+      if (body.password !== undefined && String(body.password).length > 0 && String(body.password).length < 6) {
+        return sendJson(res, 400, { error: 'A nova senha deve conter pelo menos 6 caracteres.' });
+      }
+
+      if (targetUser.role === 'admin' && targetUser.active && (nextRole !== 'admin' || !nextActive)) {
+        const admCnt = await query(
+          "SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'admin' AND active = TRUE AND id <> $1",
+          [targetId]
+        );
+        if (admCnt.rows[0].cnt === 0) {
+          return sendJson(res, 400, { error: 'Não é possível desativar ou rebaixar o único administrador ativo do sistema.' });
+        }
+      }
+
+      const hasCompanyIds = Array.isArray(body.company_ids);
+      const requestedIds = hasCompanyIds ? body.company_ids.map(Number).filter(Boolean) : [];
+      if (hasCompanyIds) {
+        assertValidAssignedCompanies(user, actorCompanyIds, requestedIds);
+      }
+
+      const updatedUser = await withTransaction(async (client) => {
+        const dup = await client.query(
+          'SELECT id FROM users WHERE LOWER(email) = LOWER($1) AND id <> $2',
+          [nextEmail, targetId]
+        );
+        if (dup.rows.length > 0) {
+          throw Object.assign(new Error('Já existe outro usuário cadastrado com este e-mail.'), { statusCode: 409 });
+        }
+
+        const hasNewPass = body.password !== undefined && String(body.password).length > 0;
+        const updRes = await client.query(
+          hasNewPass
+            ? `UPDATE users
+               SET name = $1, email = $2, role = $3, active = $4, password_hash = $5, updated_at = NOW()
+               WHERE id = $6
+               RETURNING id, name, email, role, active, created_at, updated_at`
+            : `UPDATE users
+               SET name = $1, email = $2, role = $3, active = $4, updated_at = NOW()
+               WHERE id = $5
+               RETURNING id, name, email, role, active, created_at, updated_at`,
+          hasNewPass
+            ? [nextName, nextEmail, nextRole, nextActive, hashPassword(String(body.password)), targetId]
+            : [nextName, nextEmail, nextRole, nextActive, targetId]
+        );
+
+        if (hasCompanyIds || nextRole === 'admin') {
+          await replaceUserCompanyAccess(client, {
+            actor: user,
+            targetUserId: targetId,
+            targetRole: nextRole,
+            requestedIds,
+            actorCompanyIds,
+          });
+        }
+        return updRes.rows[0];
+      });
+
+      await writeSystemAudit(user, 'USER_UPDATED', 'user', targetId, {
+        name: updatedUser.name,
+        email: updatedUser.email,
+        role: updatedUser.role,
+        active: updatedUser.active,
+        password_changed: Boolean(body.password),
+        company_ids: hasCompanyIds ? requestedIds : undefined,
+      });
+      return sendJson(res, 200, { user: updatedUser });
+    }
+
+    if (userByIdMatch && method === 'DELETE') {
+      requireRole(user, ['admin', 'accountant']);
+      const targetId = Number(userByIdMatch[1]);
+      if (targetId === user.id) {
+        return sendJson(res, 400, { error: 'Você não pode excluir sua própria conta.' });
+      }
+      const tRes = await query(
+        'SELECT id, name, email, role, active, created_by FROM users WHERE id = $1',
+        [targetId]
+      );
+      if (tRes.rows.length === 0) return sendJson(res, 404, { error: 'Usuário não encontrado.' });
+      const targetUser = tRes.rows[0];
+      const actorCompanyIds = await getUserCompanyIds(user);
+
+      await assertCanManageTargetUser(user, actorCompanyIds, targetUser, 'excluir');
+
+      if (user.role === 'accountant') {
+        const outsideRes = await query(
+          'SELECT COUNT(*)::int AS cnt FROM user_company_access WHERE user_id = $1 AND NOT (company_id = ANY($2::int[]))',
+          [targetId, actorCompanyIds.length ? actorCompanyIds : [-1]]
+        );
+        if (outsideRes.rows[0].cnt > 0) {
+          return sendJson(res, 403, {
+            error: 'Este usuário também possui vínculo com CNPJs fora da sua gestão. Remova primeiro o acesso aos seus CNPJs em "Gerenciar CNPJs".',
+          });
+        }
+      }
+
+      if (targetUser.role === 'admin' && targetUser.active) {
+        const admCnt = await query(
+          "SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'admin' AND active = TRUE AND id <> $1",
+          [targetId]
+        );
+        if (admCnt.rows[0].cnt === 0) {
+          return sendJson(res, 400, { error: 'Não é possível excluir o único administrador ativo do sistema.' });
+        }
+      }
+
+      await withTransaction(async (client) => {
+        await client.query('DELETE FROM users WHERE id = $1', [targetId]);
+      });
+
+      await writeSystemAudit(user, 'USER_DELETED', 'user', targetId, {
+        name: targetUser.name,
+        email: targetUser.email,
+        role: targetUser.role,
+      });
+      return sendJson(res, 200, { deleted: true, id: targetId });
     }
 
     // ==================== BUSINESS RULES ====================
@@ -692,12 +984,18 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       if (companyIds.length === 0) return sendJson(res, 200, { invoices: [] });
 
       const status = urlObj.searchParams.get('status');
+      const operationType = urlObj.searchParams.get('operation_type');
       const search = (urlObj.searchParams.get('q') || '').trim();
       const fromParam = urlObj.searchParams.get('from');
       const toParam = urlObj.searchParams.get('to');
       const dateField = urlObj.searchParams.get('date_field') === 'received_at' ? 'received_at' : 'issued_at';
       const params = [companyIds];
       const filters = ['i.company_id = ANY($1::int[])'];
+
+      if (operationType && (operationType === 'entrada' || operationType === 'saida')) {
+        params.push(operationType);
+        filters.push(`i.operation_type = $${params.length}`);
+      }
 
       if (status && status !== 'all') {
         if (status === 'fiscal_pending') {
@@ -732,9 +1030,10 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       const listRes = await query(
         `SELECT i.id, i.company_id, c.razao_social AS company_name, c.cnpj AS company_cnpj,
                 i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source,
-                i.supplier_cnpj, i.supplier_name, i.supplier_uf,
-                i.total_products, i.total_icms, i.total_value,
+                i.operation_type, i.supplier_cnpj, i.supplier_name, i.supplier_uf,
+                i.total_products, i.total_icms, i.total_icms_st, i.total_ibs, i.total_cbs, i.total_value,
                 i.status, i.divergences, i.divergence_count, i.fiscal_notes,
+                i.original_snapshot->>'nature_op' AS nature_op,
                 i.resolved_at, i.entered_at, i.erp_protocol
          FROM invoices i
          JOIN companies c ON c.id = i.company_id
@@ -925,6 +1224,26 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       return sendJson(res, 200, { invoice: updated });
     }
 
+    const invCienciaMatch = pathname.match(/^\/api\/invoices\/(\d+)\/manifest-ciencia$/);
+    if (invCienciaMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const invoiceId = Number(invCienciaMatch[1]);
+      const invRes = await query('SELECT id, company_id, access_key FROM invoices WHERE id = $1', [invoiceId]);
+      if (invRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      const inv = invRes.rows[0];
+      await resolveScopedCompanyIds(user, inv.company_id);
+
+      const compRes = await query('SELECT * FROM companies WHERE id = $1', [inv.company_id]);
+      const result = await manifestCiencia({
+        company: compRes.rows[0],
+        accessKey: inv.access_key,
+        invoiceId: inv.id,
+        actor: user,
+      });
+      const updatedInv = await query('SELECT * FROM invoices WHERE id = $1', [invoiceId]);
+      return sendJson(res, 200, { ...result, invoice: updatedInv.rows[0] });
+    }
+
     const invFiscalMatch = pathname.match(/^\/api\/invoices\/(\d+)\/fiscal$/);
     if (invFiscalMatch && method === 'PATCH') {
       requireRole(user, ['admin', 'accountant']);
@@ -1048,8 +1367,21 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       const companyIds = await resolveScopedCompanyIds(user, urlObj.searchParams.get('company_id'));
       const from = urlObj.searchParams.get('from');
       const to = urlObj.searchParams.get('to');
+      const operationType = urlObj.searchParams.get('operation_type') || '';
+      const ncm = urlObj.searchParams.get('ncm') || '';
+      const cClassTrib = urlObj.searchParams.get('c_class_trib') || '';
+      const stFilter = urlObj.searchParams.get('st_filter') || '';
       const limit = Math.min(100, Math.max(5, Number(urlObj.searchParams.get('limit') || 25)));
-      const report = await getReports({ companyIds, from, to, limit });
+      const report = await getReports({
+        companyIds,
+        from,
+        to,
+        operationType,
+        ncm,
+        cClassTrib,
+        stFilter,
+        limit,
+      });
       return sendJson(res, 200, report);
     }
 
@@ -1148,6 +1480,14 @@ function sanitizeCompany(c) {
     max_nsu: c.max_nsu,
     last_sync_at: c.last_sync_at,
     erp_webhook_url: c.erp_webhook_url,
+    tax_regime: c.tax_regime || 'lucro_real',
+    cnae_principal: c.cnae_principal || '',
+    st_regime: c.st_regime || 'padrao',
+    ibs_cbs_regime: c.ibs_cbs_regime || 'transicao',
+    credit_icms_enabled: c.credit_icms_enabled !== false,
+    credit_pis_cofins_enabled: c.credit_pis_cofins_enabled !== false,
+    credit_ibs_cbs_enabled: c.credit_ibs_cbs_enabled !== false,
+    fiscal_profile_notes: c.fiscal_profile_notes || '',
     active: c.active,
     created_at: c.created_at,
   };

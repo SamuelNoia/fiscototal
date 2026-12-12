@@ -7,6 +7,19 @@ const { query, withTransaction } = require('../db/pool');
 const { evaluateBusinessRules } = require('./ruleEngine');
 const { cleanDigits } = require('../utils/crypto');
 
+function resolveOperationType(parsedNFe, companyCnpj) {
+  const cleanComp = cleanDigits(companyCnpj);
+  const emitCnpj = cleanDigits(parsedNFe.supplier_cnpj);
+  const destCnpj = cleanDigits(parsedNFe.dest_cnpj);
+  if (cleanComp && emitCnpj === cleanComp && destCnpj !== cleanComp) {
+    return parsedNFe.tp_nf === '0' ? 'entrada' : 'saida';
+  }
+  if (cleanComp && destCnpj === cleanComp && emitCnpj !== cleanComp) {
+    return 'entrada';
+  }
+  return 'entrada';
+}
+
 function buildSnapshot(parsedNFe) {
   return {
     access_key: parsedNFe.access_key,
@@ -52,11 +65,82 @@ function buildSnapshot(parsedNFe) {
   };
 }
 
+function isSummaryInvoice(invoice) {
+  return Boolean(invoice && invoice.original_snapshot && invoice.original_snapshot.nature_op === 'RESUMO_SEFAZ');
+}
+
+function buildSummaryDivergence() {
+  return {
+    rule_id: null,
+    rule_name: 'Resumo SEFAZ (resNFe)',
+    rule_type: 'sefaz_summary',
+    severity: 'divergence',
+    item_number: null,
+    field: 'raw_xml',
+    expected: 'XML completo (procNFe)',
+    actual: 'Resumo (resNFe)',
+    message:
+      'NF-e recebida apenas como Resumo da SEFAZ (resNFe), sem os itens fiscais. Manifeste Ciência da Operação (210210) ou importe o XML completo (procNFe) para validar os itens e liberar a entrada.',
+  };
+}
+
+function buildManualDivergence(reason, ruleName = 'Análise / Devolução Manual') {
+  return {
+    rule_id: null,
+    rule_name: ruleName,
+    rule_type: 'manual_analysis',
+    severity: 'divergence',
+    item_number: null,
+    field: 'fiscal_notes',
+    expected: 'Liberação / Conferência Fiscal',
+    actual: 'Divergência / Análise Informada',
+    message: reason,
+  };
+}
+
+function formatDivergenceReasons(divergences = []) {
+  return (divergences || [])
+    .map((d) => `${d.rule_name || 'Regra'}: ${d.message || ''}`.trim())
+    .filter(Boolean)
+    .join(' | ');
+}
+
+async function evaluateInvoiceAgainstRules(client, { companyId, header, items, isSummary }) {
+  const [rulesRes, catalogRes, compRes] = await Promise.all([
+    client.query(
+      'SELECT * FROM business_rules WHERE company_id = $1 AND active = TRUE ORDER BY id ASC',
+      [companyId]
+    ),
+    client.query(
+      'SELECT * FROM company_ncm_catalog WHERE company_id = $1 AND active = TRUE ORDER BY LENGTH(ncm) DESC, id ASC',
+      [companyId]
+    ),
+    client.query(
+      'SELECT tax_regime, st_regime, ibs_cbs_regime, credit_icms_enabled, credit_pis_cofins_enabled, credit_ibs_cbs_enabled FROM companies WHERE id = $1',
+      [companyId]
+    ),
+  ]);
+  const evalRes = evaluateBusinessRules(rulesRes.rows, header, items, {
+    ncmCatalog: catalogRes.rows,
+    companyProfile: compRes.rows[0] || null,
+  });
+  const summaryOnly = Boolean(isSummary && items.length === 0);
+  const divergences = summaryOnly ? [buildSummaryDivergence(), ...evalRes.divergences] : evalRes.divergences;
+  return {
+    divergences,
+    blockingCount: evalRes.blockingCount + (summaryOnly ? 1 : 0),
+    hasRuleDivergence: evalRes.hasDivergence,
+    hasDivergence: summaryOnly || evalRes.hasDivergence,
+    summaryOnly,
+  };
+}
+
 async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu = null, actor }) {
   const snapshot = buildSnapshot(parsedNFe);
   const totals = snapshot.totals;
   const items = snapshot.items;
   const isSummary = parsedNFe.kind === 'resNFe';
+  const operationType = resolveOperationType(parsedNFe, company.cnpj);
 
   return withTransaction(async (client) => {
     const existing = await client.query(
@@ -67,35 +151,40 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
     if (existing.rows.length > 0) {
       const prev = existing.rows[0];
       if (!isSummary && prev.nature_op === 'RESUMO_SEFAZ') {
-        const rulesRes = await client.query(
-          'SELECT * FROM business_rules WHERE company_id = $1 AND active = TRUE ORDER BY id ASC',
-          [company.id]
-        );
-        const evalResult = evaluateBusinessRules(
-          rulesRes.rows,
-          {
+        const evalResult = await evaluateInvoiceAgainstRules(client, {
+          companyId: company.id,
+          header: {
             ...totals,
+            operation_type: operationType,
             supplier_cnpj: snapshot.supplier_cnpj,
             supplier_name: snapshot.supplier_name,
             supplier_uf: snapshot.supplier_uf,
           },
-          items
-        );
+          items,
+          isSummary: false,
+        });
         const upgradedStatus = evalResult.hasDivergence ? 'divergencia' : 'pronta_entrada';
+        const reasonsSummary = formatDivergenceReasons(evalResult.divergences);
+        const nextFiscalNotes = evalResult.hasDivergence
+          ? reasonsSummary
+          : 'XML completo (procNFe) recebido e aprovado pelas regras de negócio.';
+
         const upd = await client.query(
           `UPDATE invoices
            SET supplier_ie = $1, supplier_uf = $2,
                total_products = $3, total_freight = $4, total_discount = $5,
                total_icms = $6, total_icms_st = $7, total_ipi = $8, total_pis = $9, total_cofins = $10, total_value = $11,
-               status = $12, original_snapshot = $13::jsonb, current_data = $14::jsonb,
-               raw_xml = $15, divergences = $16::jsonb, divergence_count = $17, updated_at = NOW()
-           WHERE id = $18 RETURNING *`,
+               total_ibs = $12, total_cbs = $13, total_is = $14, operation_type = $15,
+               status = $16, original_snapshot = $17::jsonb, current_data = $18::jsonb,
+               raw_xml = $19, divergences = $20::jsonb, divergence_count = $21, fiscal_notes = $22, updated_at = NOW()
+           WHERE id = $23 RETURNING *`,
           [
             snapshot.supplier_ie, snapshot.supplier_uf,
             totals.total_products, totals.total_freight, totals.total_discount,
             totals.total_icms, totals.total_icms_st, totals.total_ipi, totals.total_pis, totals.total_cofins, totals.total_value,
+            totals.total_ibs || 0, totals.total_cbs || 0, totals.total_is || 0, operationType,
             upgradedStatus, JSON.stringify(snapshot), JSON.stringify(snapshot),
-            parsedNFe.raw_xml || '', JSON.stringify(evalResult.divergences), evalResult.divergences.length,
+            parsedNFe.raw_xml || '', JSON.stringify(evalResult.divergences), evalResult.divergences.length, nextFiscalNotes,
             prev.id,
           ]
         );
@@ -104,15 +193,17 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
             `INSERT INTO invoice_items (
               invoice_id, company_id, item_number, product_code, ean_gtin, description,
               ncm, cfop, cst_csosn, unit, quantity, unit_value, total_value, discount_value,
-              icms_value, icms_st_value, ipi_value, pis_value, cofins_value,
+              icms_value, icms_st_value, icms_st_bc, icms_st_rate, ipi_value, pis_value, cofins_value,
+              c_class_trib, ibscbs_cst, ibs_value, cbs_value,
               original_ncm, original_cfop, original_cst_csosn, original_ean_gtin, fiscal_adjusted
             ) VALUES (
-              $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, FALSE
+              $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, FALSE
             )`,
             [
               prev.id, company.id, it.item_number, it.product_code, it.ean_gtin, it.description,
               it.ncm, it.cfop, it.cst_csosn, it.unit, it.quantity, it.unit_value, it.total_value, it.discount_value,
-              it.icms_value, it.icms_st_value, it.ipi_value, it.pis_value, it.cofins_value,
+              it.icms_value, it.icms_st_value, it.icms_st_bc || 0, it.icms_st_rate || 0, it.ipi_value, it.pis_value, it.cofins_value,
+              it.c_class_trib || null, it.ibscbs_cst || null, it.ibs_value || 0, it.cbs_value || 0,
               it.ncm, it.cfop, it.cst_csosn, it.ean_gtin,
             ]
           );
@@ -125,7 +216,9 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
             prev.id, company.id,
             actor ? actor.id : null, actor ? actor.name : 'Sistema FiscoTotal', actor ? actor.role : 'system',
             prev.status, upgradedStatus,
-            'XML completo (procNFe) recebido da SEFAZ e validado pelas regras de negócio.',
+            evalResult.hasDivergence
+              ? `XML completo (procNFe) recebido com ${evalResult.divergences.length} divergência(s): ${reasonsSummary}`
+              : 'XML completo (procNFe) recebido e aprovado automaticamente pelas regras de negócio.',
           ]
         );
         return { created: false, upgraded: true, duplicate: false, invoice: upd.rows[0] };
@@ -139,55 +232,36 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
       };
     }
 
-    const rulesRes = await client.query(
-      'SELECT * FROM business_rules WHERE company_id = $1 AND active = TRUE ORDER BY id ASC',
-      [company.id]
-    );
-
-    const evalResult = isSummary
-      ? {
-          divergences: [
-            {
-              rule_id: null,
-              rule_name: 'Resumo SEFAZ (resNFe)',
-              rule_type: 'sefaz_summary',
-              severity: 'divergence',
-              item_number: null,
-              field: 'raw_xml',
-              expected: 'XML completo (procNFe)',
-              actual: 'Resumo (resNFe)',
-              message: 'NF-e recebida apenas como resumo da SEFAZ (resNFe). Aguardando XML completo (procNFe) para liberar entrada.',
-            },
-          ],
-          blockingCount: 1,
-          hasDivergence: true,
-        }
-      : evaluateBusinessRules(
-          rulesRes.rows,
-          {
-            ...totals,
-            supplier_cnpj: snapshot.supplier_cnpj,
-            supplier_name: snapshot.supplier_name,
-            supplier_uf: snapshot.supplier_uf,
-          },
-          items
-        );
+    const evalResult = await evaluateInvoiceAgainstRules(client, {
+      companyId: company.id,
+      header: {
+        ...totals,
+        operation_type: operationType,
+        supplier_cnpj: snapshot.supplier_cnpj,
+        supplier_name: snapshot.supplier_name,
+        supplier_uf: snapshot.supplier_uf,
+      },
+      items,
+      isSummary,
+    });
 
     const initialStatus = isSummary ? 'em_analise' : (evalResult.hasDivergence ? 'divergencia' : 'pronta_entrada');
+    const reasonsSummary = formatDivergenceReasons(evalResult.divergences);
+    const initialFiscalNotes = evalResult.hasDivergence ? reasonsSummary : null;
 
     const invRes = await client.query(
       `INSERT INTO invoices (
         company_id, access_key, nfe_number, series, model, issued_at,
         source, nsu, supplier_cnpj, supplier_name, supplier_ie, supplier_uf,
         total_products, total_freight, total_discount, total_icms, total_icms_st,
-        total_ipi, total_pis, total_cofins, total_value,
-        status, original_snapshot, current_data, raw_xml, divergences, divergence_count
+        total_ipi, total_pis, total_cofins, total_ibs, total_cbs, total_is, total_value, operation_type,
+        status, original_snapshot, current_data, raw_xml, divergences, divergence_count, fiscal_notes
       ) VALUES (
         $1, $2, $3, $4, $5, $6,
         $7, $8, $9, $10, $11, $12,
         $13, $14, $15, $16, $17,
-        $18, $19, $20, $21,
-        $22, $23::jsonb, $24::jsonb, $25, $26::jsonb, $27
+        $18, $19, $20, $21, $22, $23, $24, $25,
+        $26, $27::jsonb, $28::jsonb, $29, $30::jsonb, $31, $32
       ) RETURNING *`,
       [
         company.id,
@@ -210,13 +284,18 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
         totals.total_ipi,
         totals.total_pis,
         totals.total_cofins,
+        totals.total_ibs || 0,
+        totals.total_cbs || 0,
+        totals.total_is || 0,
         totals.total_value,
+        operationType,
         initialStatus,
         JSON.stringify(snapshot),
         JSON.stringify(snapshot),
         parsedNFe.raw_xml || '',
         JSON.stringify(evalResult.divergences),
         evalResult.divergences.length,
+        initialFiscalNotes,
       ]
     );
 
@@ -227,13 +306,15 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
         `INSERT INTO invoice_items (
           invoice_id, company_id, item_number, product_code, ean_gtin, description,
           ncm, cfop, cst_csosn, unit, quantity, unit_value, total_value, discount_value,
-          icms_value, icms_st_value, ipi_value, pis_value, cofins_value,
+          icms_value, icms_st_value, icms_st_bc, icms_st_rate, ipi_value, pis_value, cofins_value,
+          c_class_trib, ibscbs_cst, ibs_value, cbs_value,
           original_ncm, original_cfop, original_cst_csosn, original_ean_gtin, fiscal_adjusted
         ) VALUES (
           $1, $2, $3, $4, $5, $6,
           $7, $8, $9, $10, $11, $12, $13, $14,
-          $15, $16, $17, $18, $19,
-          $20, $21, $22, $23, FALSE
+          $15, $16, $17, $18, $19, $20, $21,
+          $22, $23, $24, $25,
+          $26, $27, $28, $29, FALSE
         )`,
         [
           invoice.id,
@@ -252,9 +333,15 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
           it.discount_value,
           it.icms_value,
           it.icms_st_value,
+          it.icms_st_bc || 0,
+          it.icms_st_rate || 0,
           it.ipi_value,
           it.pis_value,
           it.cofins_value,
+          it.c_class_trib || null,
+          it.ibscbs_cst || null,
+          it.ibs_value || 0,
+          it.cbs_value || 0,
           it.ncm,
           it.cfop,
           it.cst_csosn,
@@ -278,7 +365,7 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
         initialStatus,
         JSON.stringify([]),
         evalResult.hasDivergence
-          ? `NF-e capturada (${source}) e encaminhada para Divergência (${evalResult.blockingCount} regra(s) violada(s)).`
+          ? `NF-e capturada (${source}) com ${evalResult.blockingCount} divergência(s): ${reasonsSummary}`
           : `NF-e capturada (${source}) e aprovada automaticamente pelas regras de negócio.`,
       ]
     );
@@ -304,7 +391,18 @@ async function applyFiscalUpdate({ invoiceId, actor, itemAdjustments = [], fisca
       [invoiceId]
     );
     const items = itemsRes.rows;
+    const summaryOnly = isSummaryInvoice(invoice) && items.length === 0;
+
+    if (summaryOnly && targetStatus === 'pronta_entrada') {
+      throw Object.assign(
+        new Error('NF-e capturada apenas como Resumo SEFAZ (resNFe), sem itens. Manifeste Ciência (210210) ou importe o XML completo (procNFe) antes de liberar para entrada.'),
+        { statusCode: 409 }
+      );
+    }
+
+    const trimmedFiscalNotes = fiscalNotes !== undefined && fiscalNotes !== null ? String(fiscalNotes).trim() : '';
     const diffLog = [];
+    const pendingItemUpdates = [];
 
     for (const adj of itemAdjustments) {
       const targetItem = items.find((it) => Number(it.item_number) === Number(adj.item_number));
@@ -334,17 +432,27 @@ async function applyFiscalUpdate({ invoiceId, actor, itemAdjustments = [], fisca
       }
 
       if (itemChanges.length > 0) {
+        const itemReason = String(adj.adjustment_reason || trimmedFiscalNotes || '').trim();
+        if (!itemReason) {
+          throw Object.assign(
+            new Error('Informe obrigatoriamente o Parecer / Justificativa Fiscal para registrar alterações nos itens da NF-e.'),
+            { statusCode: 400 }
+          );
+        }
         diffLog.push(...itemChanges);
-        const reason = adj.adjustment_reason || fiscalNotes || 'Ajuste fiscal realizado pelo contador';
         targetItem.fiscal_adjusted = true;
-        targetItem.adjustment_reason = reason;
-        await client.query(
-          `UPDATE invoice_items
-           SET ncm = $1, cfop = $2, cst_csosn = $3, ean_gtin = $4, fiscal_adjusted = TRUE, adjustment_reason = $5
-           WHERE id = $6`,
-          [nextNcm, nextCfop, nextCst, nextEan, reason, targetItem.id]
-        );
+        targetItem.adjustment_reason = itemReason;
+        pendingItemUpdates.push([nextNcm, nextCfop, nextCst, nextEan, itemReason, targetItem.id]);
       }
+    }
+
+    for (const params of pendingItemUpdates) {
+      await client.query(
+        `UPDATE invoice_items
+         SET ncm = $1, cfop = $2, cst_csosn = $3, ean_gtin = $4, fiscal_adjusted = TRUE, adjustment_reason = $5
+         WHERE id = $6`,
+        params
+      );
     }
 
     const currentData = {
@@ -365,39 +473,54 @@ async function applyFiscalUpdate({ invoiceId, actor, itemAdjustments = [], fisca
         fiscal_adjusted: it.fiscal_adjusted,
         adjustment_reason: it.adjustment_reason,
       })),
-      fiscal_notes: fiscalNotes !== undefined ? fiscalNotes : invoice.fiscal_notes,
+      fiscal_notes: fiscalNotes !== undefined ? trimmedFiscalNotes : invoice.fiscal_notes,
     };
 
-    let divergences = invoice.divergences || [];
-    let divergenceCount = invoice.divergence_count || 0;
-
+    let divergences = Array.isArray(invoice.divergences) ? [...invoice.divergences] : [];
     if (revalidateRules || diffLog.length > 0) {
-      const rulesRes = await client.query(
-        'SELECT * FROM business_rules WHERE company_id = $1 AND active = TRUE ORDER BY id ASC',
-        [invoice.company_id]
-      );
-      const evalRes = evaluateBusinessRules(
-        rulesRes.rows,
-        {
+      const evalRes = await evaluateInvoiceAgainstRules(client, {
+        companyId: invoice.company_id,
+        header: {
           total_products: Number(invoice.total_products),
           total_freight: Number(invoice.total_freight),
           total_discount: Number(invoice.total_discount),
           total_icms_st: Number(invoice.total_icms_st),
           total_ipi: Number(invoice.total_ipi),
           total_value: Number(invoice.total_value),
+          operation_type: invoice.operation_type || 'entrada',
           supplier_cnpj: invoice.supplier_cnpj,
           supplier_name: invoice.supplier_name,
           supplier_uf: invoice.supplier_uf,
         },
-        items
-      );
+        items,
+        isSummary: isSummaryInvoice(invoice),
+      });
       divergences = evalRes.divergences;
-      divergenceCount = divergences.length;
     }
 
     const nextStatus = targetStatus || invoice.status;
+    const isMovingToHold = ['divergencia', 'em_analise'].includes(nextStatus);
+    if (isMovingToHold && divergences.length === 0) {
+      if (!trimmedFiscalNotes) {
+        throw Object.assign(
+          new Error('Informe obrigatoriamente o motivo/parecer fiscal ao enviar ou manter a NF-e em Divergência / Em Análise.'),
+          { statusCode: 400 }
+        );
+      }
+      divergences = [
+        buildManualDivergence(
+          trimmedFiscalNotes,
+          nextStatus === 'divergencia' ? 'Devolução Manual p/ Divergência' : 'Análise Fiscal Manual'
+        ),
+      ];
+    } else if (nextStatus === 'pronta_entrada') {
+      divergences = divergences.filter((d) => d.rule_type !== 'manual_analysis');
+    }
+
+    const divergenceCount = divergences.length;
     const isResolving = nextStatus === 'pronta_entrada' && invoice.status !== 'pronta_entrada';
-    const nextNotes = fiscalNotes !== undefined ? fiscalNotes : invoice.fiscal_notes;
+    const nextNotes = trimmedFiscalNotes
+      || (divergences.length > 0 ? formatDivergenceReasons(divergences) : invoice.fiscal_notes);
 
     const updatedRes = await client.query(
       `UPDATE invoices
@@ -429,6 +552,10 @@ async function applyFiscalUpdate({ invoiceId, actor, itemAdjustments = [], fisca
         ? 'FISCAL_EDIT'
         : 'STATUS_CHANGE';
 
+    const historyNote = nextNotes
+      ? `${nextNotes}${divergences.length > 0 && trimmedFiscalNotes ? ` (${divergences.length} divergência(s) ativa(s))` : ''}`
+      : `Status atualizado de ${invoice.status} para ${nextStatus}.`;
+
     await client.query(
       `INSERT INTO invoice_history (
         invoice_id, company_id, actor_id, actor_name, actor_role, action, from_status, to_status, changes_diff, notes
@@ -443,7 +570,7 @@ async function applyFiscalUpdate({ invoiceId, actor, itemAdjustments = [], fisca
         invoice.status,
         nextStatus,
         JSON.stringify(diffLog),
-        nextNotes || `Status atualizado de ${invoice.status} para ${nextStatus}.`,
+        historyNote,
       ]
     );
 
@@ -566,53 +693,81 @@ async function revalidateInvoice({ invoiceId, actor, mode = 'auto', notes }) {
     );
     const items = itemsRes.rows;
 
-    const rulesRes = await client.query(
-      'SELECT * FROM business_rules WHERE company_id = $1 AND active = TRUE ORDER BY id ASC',
-      [invoice.company_id]
-    );
-
-    const evalRes = evaluateBusinessRules(
-      rulesRes.rows,
-      {
+    const evalRes = await evaluateInvoiceAgainstRules(client, {
+      companyId: invoice.company_id,
+      header: {
         total_products: Number(invoice.total_products),
         total_freight: Number(invoice.total_freight),
         total_discount: Number(invoice.total_discount),
         total_icms_st: Number(invoice.total_icms_st),
         total_ipi: Number(invoice.total_ipi),
         total_value: Number(invoice.total_value),
+        operation_type: invoice.operation_type || 'entrada',
         supplier_cnpj: invoice.supplier_cnpj,
         supplier_name: invoice.supplier_name,
         supplier_uf: invoice.supplier_uf,
       },
-      items
-    );
+      items,
+      isSummary: isSummaryInvoice(invoice),
+    });
 
+    const trimmedNotes = String(notes || '').trim();
+    let divergences = [...evalRes.divergences];
     let nextStatus = invoice.status;
-    if (mode === 'divergencia') {
-      nextStatus = 'divergencia';
-    } else if (mode === 'em_analise') {
-      nextStatus = 'em_analise';
+
+    if (mode === 'divergencia' || mode === 'em_analise') {
+      nextStatus = mode;
+      if (divergences.length === 0) {
+        if (!trimmedNotes) {
+          throw Object.assign(
+            new Error('Informe obrigatoriamente o motivo para enviar ou manter a NF-e em divergência/análise.'),
+            { statusCode: 400 }
+          );
+        }
+        divergences = [
+          buildManualDivergence(
+            trimmedNotes,
+            mode === 'divergencia' ? 'Devolução p/ Início do Kanban' : 'Retorno p/ Análise Fiscal'
+          ),
+        ];
+      } else if (trimmedNotes) {
+        divergences.push(
+          buildManualDivergence(
+            trimmedNotes,
+            mode === 'divergencia' ? 'Motivo adicional (Divergência)' : 'Motivo adicional (Análise)'
+          )
+        );
+      }
+    } else if (evalRes.summaryOnly) {
+      nextStatus = evalRes.hasRuleDivergence ? 'divergencia' : 'em_analise';
     } else {
       nextStatus = evalRes.hasDivergence ? 'divergencia' : 'pronta_entrada';
     }
+
+    const reasonsSummary = formatDivergenceReasons(divergences);
+    const nextFiscalNotes = trimmedNotes
+      || (divergences.length > 0 ? reasonsSummary : 'Aprovada na revalidação automática das regras de negócio.');
 
     const upd = await client.query(
       `UPDATE invoices
        SET status = $1,
            divergences = $2::jsonb,
            divergence_count = $3,
+           fiscal_notes = $4,
            updated_at = NOW()
-       WHERE id = $4
+       WHERE id = $5
        RETURNING *`,
-      [nextStatus, JSON.stringify(evalRes.divergences), evalRes.divergences.length, invoiceId]
+      [nextStatus, JSON.stringify(divergences), divergences.length, nextFiscalNotes, invoiceId]
     );
 
-    const defaultNote =
+    const historyNote =
       mode === 'divergencia'
-        ? `Nota retornada ao início do Kanban (Divergência) após revalidação (${evalRes.divergences.length} divergência(s)).`
+        ? `Nota retornada ao início do Kanban (Divergência) — Motivo: ${trimmedNotes || reasonsSummary}`
         : mode === 'em_analise'
-          ? `Nota trazida de volta para Em Análise (${evalRes.divergences.length} divergência(s) encontrada(s)).`
-          : `Revalidação automática das regras: ${evalRes.divergences.length} divergência(s) ativa(s).`;
+          ? `Nota trazida de volta para Em Análise — Motivo: ${trimmedNotes || reasonsSummary}`
+          : divergences.length > 0
+            ? `Revalidação das regras (${divergences.length} divergência(s)): ${reasonsSummary}`
+            : 'Revalidação automática das regras: nenhuma divergência ativa; nota aprovada.';
 
     await client.query(
       `INSERT INTO invoice_history (
@@ -626,7 +781,7 @@ async function revalidateInvoice({ invoiceId, actor, mode = 'auto', notes }) {
         actor.role,
         invoice.status,
         nextStatus,
-        notes || defaultNote,
+        historyNote,
       ]
     );
 
@@ -651,6 +806,14 @@ async function revalidateCompanyInvoices({ companyId, actor, includeEntered = fa
 }
 
 async function sendToAnalysis({ invoiceId, actor, reason }) {
+  const trimmedReason = String(reason || '').trim();
+  if (!trimmedReason) {
+    throw Object.assign(
+      new Error('Informe obrigatoriamente o motivo para enviar esta NF-e para Análise Fiscal.'),
+      { statusCode: 400 }
+    );
+  }
+
   return withTransaction(async (client) => {
     const invRes = await client.query('SELECT * FROM invoices WHERE id = $1 FOR UPDATE', [invoiceId]);
     if (invRes.rows.length === 0) {
@@ -667,9 +830,21 @@ async function sendToAnalysis({ invoiceId, actor, reason }) {
       throw Object.assign(new Error('Esta nota já está em análise no fiscal.'), { statusCode: 409 });
     }
 
+    const existingReal = (Array.isArray(invoice.divergences) ? invoice.divergences : []).filter(
+      (d) => d.rule_type !== 'manual_analysis'
+    );
+    const nextDivergences = [...existingReal, buildManualDivergence(trimmedReason, 'Solicitação de Análise (Operação)')];
+
     const upd = await client.query(
-      `UPDATE invoices SET status = 'em_analise', updated_at = NOW() WHERE id = $1 RETURNING *`,
-      [invoiceId]
+      `UPDATE invoices
+       SET status = 'em_analise',
+           divergences = $1::jsonb,
+           divergence_count = $2,
+           fiscal_notes = $3,
+           updated_at = NOW()
+       WHERE id = $4
+       RETURNING *`,
+      [JSON.stringify(nextDivergences), nextDivergences.length, trimmedReason, invoiceId]
     );
 
     await client.query(
@@ -683,7 +858,7 @@ async function sendToAnalysis({ invoiceId, actor, reason }) {
         actor.name,
         actor.role,
         invoice.status,
-        reason || `Enviada para análise fiscal por ${actor.name}.`,
+        `Enviada para análise fiscal por ${actor.name} — Motivo: ${trimmedReason}`,
       ]
     );
 
@@ -692,6 +867,14 @@ async function sendToAnalysis({ invoiceId, actor, reason }) {
 }
 
 async function unmarkErpEntry({ invoiceId, actor, targetStatus = 'pronta_entrada', reason }) {
+  const trimmedReason = String(reason || '').trim();
+  if (!trimmedReason) {
+    throw Object.assign(
+      new Error('Informe obrigatoriamente o motivo para desmarcar o lançamento no sistema interno.'),
+      { statusCode: 400 }
+    );
+  }
+
   const allowedTargets = ['pronta_entrada', 'em_analise', 'divergencia'];
   const nextStatus = allowedTargets.includes(targetStatus) ? targetStatus : 'pronta_entrada';
 
@@ -706,12 +889,24 @@ async function unmarkErpEntry({ invoiceId, actor, targetStatus = 'pronta_entrada
     }
 
     const oldProtocol = invoice.erp_protocol || '';
+    let nextDivergences = Array.isArray(invoice.divergences) ? [...invoice.divergences] : [];
+    if (['em_analise', 'divergencia'].includes(nextStatus) && nextDivergences.length === 0) {
+      nextDivergences = [buildManualDivergence(trimmedReason, 'Lançamento ERP Desmarcado')];
+    }
+
     const upd = await client.query(
       `UPDATE invoices
-       SET status = $1, entered_by = NULL, entered_at = NULL, erp_protocol = NULL, updated_at = NOW()
-       WHERE id = $2
+       SET status = $1,
+           divergences = $2::jsonb,
+           divergence_count = $3,
+           fiscal_notes = $4,
+           entered_by = NULL,
+           entered_at = NULL,
+           erp_protocol = NULL,
+           updated_at = NOW()
+       WHERE id = $5
        RETURNING *`,
-      [nextStatus, invoiceId]
+      [nextStatus, JSON.stringify(nextDivergences), nextDivergences.length, trimmedReason, invoiceId]
     );
 
     await client.query(
@@ -726,7 +921,7 @@ async function unmarkErpEntry({ invoiceId, actor, targetStatus = 'pronta_entrada
         actor.role,
         nextStatus,
         JSON.stringify([{ field: 'erp_protocol', before: oldProtocol, after: '' }]),
-        reason || `Lançamento no sistema desmarcado pelo fiscal (protocolo anterior: ${oldProtocol}).`,
+        `Lançamento desmarcado por ${actor.name} (protocolo anterior: ${oldProtocol}) — Motivo: ${trimmedReason}`,
       ]
     );
 
@@ -752,4 +947,8 @@ module.exports = {
   unmarkErpEntry,
   registerErpEntry,
   logInvoiceAction,
+  isSummaryInvoice,
+  buildSummaryDivergence,
+  buildManualDivergence,
+  formatDivergenceReasons,
 };

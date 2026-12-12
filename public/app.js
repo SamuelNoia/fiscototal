@@ -23,9 +23,13 @@ const state = {
   selectedCompanyId: 'all',
   activeTab: 'dashboard',
   kanbanFilters: getDefaultKanbanFilters(),
-  reportSubTab: 'ncm',
+  reportSubTab: 'st_audit',
   reportFrom: '',
   reportTo: '',
+  reportOpType: '',
+  reportNcm: '',
+  reportClassTrib: '',
+  reportStFilter: '',
   lastReportData: null,
   manuals: [],
   activeManualId: 'operacao',
@@ -49,6 +53,9 @@ const RULE_TYPE_LABELS = {
   uf_allowed: 'UFs de Emitente Permitidas',
   tax_consistency: 'Consistência Matemática dos Totais',
   max_item_discount_pct: 'Desconto Máximo por Item (%)',
+  st_audit: 'Auditoria de ST (Compras/Vendas sem ST)',
+  classtrib_required: 'Exigência de cClassTrib (IBS/CBS)',
+  ibs_cbs_consistency: 'Consistência de Cálculo IBS/CBS',
 };
 
 function esc(str) {
@@ -369,6 +376,11 @@ async function renderDashboard() {
                   <td><strong>${fmtMoney(inv.total_value)}</strong></td>
                   <td>
                     ${statusBadgeHtml(inv)}
+                    ${
+                      getInvoiceReasonSummary(inv)
+                        ? `<div class="muted-sm" style="max-width:260px">${esc(getInvoiceReasonSummary(inv))}</div>`
+                        : ''
+                    }
                     ${inv.erp_protocol ? `<div class="mono muted-sm">${esc(inv.erp_protocol)}</div>` : ''}
                   </td>
                   <td>
@@ -439,6 +451,19 @@ async function renderDashboard() {
   paintTable();
 }
 
+function getInvoiceReasonSummary(inv) {
+  const divs = Array.isArray(inv.divergences) ? inv.divergences : [];
+  if (divs.length > 0) {
+    const first = `${divs[0].rule_name || 'Divergência'}: ${divs[0].message || ''}`.trim();
+    return divs.length > 1 ? `${first} (+${divs.length - 1})` : first;
+  }
+  if (inv.fiscal_notes) return String(inv.fiscal_notes);
+  if (inv.status === 'divergencia' || inv.status === 'em_analise') {
+    return 'Em análise sem justificativa registrada (clique em Revalidar).';
+  }
+  return '';
+}
+
 async function handleEnterErp(invoiceId) {
   const protocol = window.prompt('Informe o número do lançamento/protocolo no sistema interno (ERP) ou deixe em branco para gerar automático:');
   if (protocol === null) return;
@@ -455,12 +480,16 @@ async function handleEnterErp(invoiceId) {
 }
 
 async function handleSendToAnalysis(invoiceId) {
-  const reason = window.prompt('Informe o motivo para enviar esta NF-e para Análise Fiscal (opcional):');
+  const reason = window.prompt('Informe obrigatoriamente o motivo para enviar esta NF-e para Análise Fiscal:');
   if (reason === null) return;
+  if (!reason.trim()) {
+    toast('Informe o motivo antes de enviar a nota para Análise Fiscal.', 'error');
+    return;
+  }
   try {
     await api(`/api/invoices/${invoiceId}/send-to-analysis`, {
       method: 'POST',
-      body: JSON.stringify({ reason: reason.trim() || undefined }),
+      body: JSON.stringify({ reason: reason.trim() }),
     });
     toast('Nota enviada para Em Análise no Fiscal.', 'success');
     await navigate(state.activeTab);
@@ -470,12 +499,16 @@ async function handleSendToAnalysis(invoiceId) {
 }
 
 async function handleUnmarkEntry(invoiceId) {
-  const reason = window.prompt('Motivo para desmarcar o lançamento no sistema (a nota voltará para Pronta para Entrada):');
+  const reason = window.prompt('Informe obrigatoriamente o motivo para desmarcar o lançamento no sistema (a nota voltará para Pronta para Entrada):');
   if (reason === null) return;
+  if (!reason.trim()) {
+    toast('Informe o motivo antes de desmarcar o lançamento.', 'error');
+    return;
+  }
   try {
     await api(`/api/invoices/${invoiceId}/unmark-entry`, {
       method: 'POST',
-      body: JSON.stringify({ target_status: 'pronta_entrada', reason: reason.trim() || undefined }),
+      body: JSON.stringify({ target_status: 'pronta_entrada', reason: reason.trim() }),
     });
     toast('Lançamento no sistema desmarcado pelo fiscal.', 'success');
     await navigate(state.activeTab);
@@ -484,14 +517,42 @@ async function handleUnmarkEntry(invoiceId) {
   }
 }
 
-async function handleRevalidateInvoice(invoiceId, mode = 'auto') {
+async function handleRevalidateInvoice(invoiceId, mode = 'auto', presetNotes = '') {
+  let notes = String(presetNotes || '').trim();
+  if ((mode === 'divergencia' || mode === 'em_analise') && !notes) {
+    const promptMsg =
+      mode === 'divergencia'
+        ? 'Informe o motivo para retornar esta NF-e ao início do Kanban (Divergência):'
+        : 'Informe o motivo para trazer esta NF-e de volta para Em Análise:';
+    const input = window.prompt(promptMsg);
+    if (input === null) return null;
+    notes = input.trim();
+    if (!notes) {
+      toast('É obrigatório informar o motivo ao mover a nota para Divergência ou Análise.', 'error');
+      return null;
+    }
+  }
   try {
     const res = await api(`/api/invoices/${invoiceId}/revalidate`, {
       method: 'POST',
-      body: JSON.stringify({ mode }),
+      body: JSON.stringify({ mode, notes: notes || undefined }),
     });
     toast(`Revalidação concluída! Status atual: ${res.invoice.status}`, 'success');
     return res.invoice;
+  } catch (err) {
+    toast(err.message, 'error');
+    return null;
+  }
+}
+
+async function handleManifestCiencia(invoiceId) {
+  try {
+    const res = await api(`/api/invoices/${invoiceId}/manifest-ciencia`, {
+      method: 'POST',
+      body: '{}',
+    });
+    toast(res.message, res.ok ? 'success' : 'error');
+    return res;
   } catch (err) {
     toast(err.message, 'error');
     return null;
@@ -508,6 +569,7 @@ async function renderKanban() {
   const kf = state.kanbanFilters;
   const qs = new URLSearchParams({ company_id: state.selectedCompanyId });
   if (kf.q.trim()) qs.set('q', kf.q.trim());
+  if (kf.operationType) qs.set('operation_type', kf.operationType);
   if (kf.from) qs.set('from', new Date(kf.from).toISOString());
   if (kf.to) {
     const toDt = new Date(kf.to);
@@ -532,6 +594,14 @@ async function renderKanban() {
       <div class="field field-search">
         <label for="kanban-search">Pesquisar no Kanban</label>
         <input id="kanban-search" type="search" value="${esc(kf.q)}" placeholder="Nº NF-e, chave de acesso, fornecedor ou CNPJ..." />
+      </div>
+      <div class="field">
+        <label for="kanban-op-type">Operação</label>
+        <select id="kanban-op-type">
+          <option value="" ${!kf.operationType ? 'selected' : ''}>Todas (Compras e Vendas)</option>
+          <option value="entrada" ${kf.operationType === 'entrada' ? 'selected' : ''}>Compras (Entrada)</option>
+          <option value="saida" ${kf.operationType === 'saida' ? 'selected' : ''}>Vendas (Saída)</option>
+        </select>
       </div>
       <div class="field">
         <label for="kanban-date-field">Filtrar por</label>
@@ -578,7 +648,7 @@ async function renderKanban() {
                         (inv) => `
                         <div class="kanban-card status-${inv.status}">
                           <div class="row-gap" style="justify-content:space-between">
-                            <strong>NF #${esc(inv.nfe_number)}</strong>
+                            <strong>NF #${esc(inv.nfe_number)} <span class="badge ${inv.operation_type === 'saida' ? 'badge-em_analise' : 'badge-neutral'}" style="font-size:10px">${inv.operation_type === 'saida' ? 'VENDA' : 'COMPRA'}</span></strong>
                             <strong>${fmtMoney(inv.total_value)}</strong>
                           </div>
                           <div style="font-size:12.5px;font-weight:600">${esc(inv.supplier_name)}</div>
@@ -587,7 +657,17 @@ async function renderKanban() {
                           ${
                             inv.divergence_count > 0
                               ? `<span class="badge badge-danger">${inv.divergence_count} divergência(s)</span>`
-                              : `<span class="badge badge-pronta_entrada">Sem divergências</span>`
+                              : inv.status === 'divergencia' || inv.status === 'em_analise'
+                                ? `<span class="badge badge-divergencia">Análise / Pendência Fiscal</span>`
+                                : `<span class="badge badge-pronta_entrada">Sem divergências</span>`
+                          }
+                          ${inv.nature_op === 'RESUMO_SEFAZ' ? `<span class="badge badge-neutral">Resumo SEFAZ (resNFe)</span>` : ''}
+                          ${
+                            getInvoiceReasonSummary(inv) && (inv.divergence_count > 0 || inv.status === 'divergencia' || inv.status === 'em_analise')
+                              ? `<div class="muted-sm" style="color:#9a3412;margin-top:4px"><strong>Motivo:</strong> ${esc(getInvoiceReasonSummary(inv))}</div>`
+                              : inv.fiscal_notes
+                                ? `<div class="muted-sm" style="margin-top:4px"><strong>Obs.:</strong> ${esc(inv.fiscal_notes)}</div>`
+                                : ''
                           }
                           <div class="row-gap" style="margin-top:6px">
                             <button class="btn btn-primary btn-sm" data-kanban-open="${inv.id}">${isAccountant ? 'Inspecionar / Ajustar' : 'Detalhes'}</button>
@@ -670,6 +750,7 @@ async function renderKanban() {
     e.preventDefault();
     state.kanbanFilters = {
       q: document.getElementById('kanban-search').value,
+      operationType: document.getElementById('kanban-op-type').value,
       dateField: document.getElementById('kanban-date-field').value,
       from: document.getElementById('kanban-from').value,
       to: document.getElementById('kanban-to').value,
@@ -687,10 +768,19 @@ async function renderKanban() {
   });
   main.querySelectorAll('[data-kanban-move]').forEach((b) => {
     b.addEventListener('click', async () => {
+      const reason = window.prompt(
+        'Informe o motivo / observação para assumir esta NF-e em Análise Fiscal:',
+        'Assumida para análise fiscal detalhada no Kanban.'
+      );
+      if (reason === null) return;
+      if (!reason.trim()) {
+        toast('Informe o motivo ao mover a nota para Análise.', 'error');
+        return;
+      }
       try {
         await api(`/api/invoices/${b.dataset.kanbanMove}/fiscal`, {
           method: 'PATCH',
-          body: JSON.stringify({ target_status: b.dataset.to, fiscal_notes: 'Assumida para análise fiscal no Kanban.' }),
+          body: JSON.stringify({ target_status: b.dataset.to, fiscal_notes: reason.trim() }),
         });
         toast('Nota movida para Em Análise.', 'success');
         await renderKanban();
@@ -798,7 +888,7 @@ async function openInvoiceModal(invoiceId) {
       ${
         divergences.length > 0
           ? `<div class="alert alert-danger">
-              <strong>Divergências detectadas pelas regras de negócio (${divergences.length}):</strong>
+              <strong>Divergências / Motivos registrados (${divergences.length}):</strong>
               <ul style="margin:6px 0 0 18px;padding:0">
                 ${divergences
                   .map(
@@ -808,7 +898,12 @@ async function openInvoiceModal(invoiceId) {
                   .join('')}
               </ul>
             </div>`
-          : `<div class="alert alert-success">Nenhuma divergência ativa nas regras de negócio desta empresa.</div>`
+          : ['divergencia', 'em_analise'].includes(invoice.status)
+            ? `<div class="alert alert-warning">
+                <strong>Nota em ${invoice.status === 'divergencia' ? 'Divergência' : 'Análise Fiscal'} — Motivo registrado:</strong><br/>
+                ${esc(invoice.fiscal_notes || (history[0] && history[0].notes) || 'Nenhum motivo explícito encontrado (registro legado). Clique em "Revalidar Regras" ou preencha o Parecer Fiscal abaixo.')}
+              </div>`
+            : `<div class="alert alert-success">Nenhuma divergência ativa nas regras de negócio desta empresa.</div>`
       }
 
       <div>
@@ -994,12 +1089,17 @@ async function openInvoiceModal(invoiceId) {
         ${
           isAccountant
             ? `<div class="row-gap">
+                ${
+                  snap.nature_op === 'RESUMO_SEFAZ'
+                    ? `<button class="btn btn-warning btn-sm" id="modal-manifest-ciencia">Manifestar Ciência (210210)</button>`
+                    : ''
+                }
                 <button class="btn btn-outline btn-sm" id="modal-reval-auto">Revalidar Regras</button>
                 <button class="btn btn-outline btn-sm" id="modal-reval-div">Voltar Início Kanban</button>
                 <button class="btn btn-outline btn-sm" id="modal-reval-ana">Trazer p/ Análise</button>
                 <button class="btn btn-outline btn-sm" id="modal-save-fiscal">Salvar Ajustes</button>
                 ${
-                  invoice.status !== 'pronta_entrada' && invoice.status !== 'entrada_realizada'
+                  invoice.status !== 'pronta_entrada' && invoice.status !== 'entrada_realizada' && snap.nature_op !== 'RESUMO_SEFAZ'
                     ? `<button class="btn btn-primary btn-sm" id="modal-approve-fiscal">Liberar para Entrada (Pronta)</button>`
                     : ''
                 }
@@ -1128,11 +1228,30 @@ async function openInvoiceModal(invoiceId) {
       });
     }
 
+    const cienciaBtn = document.getElementById('modal-manifest-ciencia');
+    if (cienciaBtn) {
+      cienciaBtn.addEventListener('click', async () => {
+        cienciaBtn.disabled = true;
+        cienciaBtn.textContent = 'Manifestando na SEFAZ...';
+        const res = await handleManifestCiencia(invoice.id);
+        if (res) {
+          closeModal();
+          await navigate(state.activeTab);
+          await openInvoiceModal(invoice.id);
+        } else {
+          cienciaBtn.disabled = false;
+          cienciaBtn.textContent = 'Manifestar Ciência (210210)';
+        }
+      });
+    }
+
     const bindRevalBtn = (id, mode) => {
       const btn = document.getElementById(id);
       if (!btn) return;
       btn.addEventListener('click', async () => {
-        const upd = await handleRevalidateInvoice(invoice.id, mode);
+        const notesEl = document.getElementById('modal-fiscal-notes');
+        const preset = notesEl && (mode === 'divergencia' || mode === 'em_analise') ? notesEl.value.trim() : '';
+        const upd = await handleRevalidateInvoice(invoice.id, mode, preset);
         if (upd) {
           closeModal();
           await navigate(state.activeTab);
@@ -1331,6 +1450,18 @@ async function renderRulesView() {
       paramLbl.textContent = 'UFs Permitidas (ex.: SP, MG, PR)';
       paramInp.placeholder = 'SP, MG, RJ';
       paramInp.disabled = false;
+    } else if (t === 'ibs_cbs_consistency') {
+      paramLbl.textContent = 'Tolerância de Centavos IBS/CBS (R$)';
+      paramInp.placeholder = '0.50';
+      paramInp.disabled = false;
+    } else if (t === 'st_audit') {
+      paramLbl.textContent = 'NCMs sujeitos a ST (ou vazio para usar Matriz da Empresa)';
+      paramInp.placeholder = '22021000, 24022000';
+      paramInp.disabled = false;
+    } else if (t === 'classtrib_required') {
+      paramLbl.textContent = 'cClassTrib permitidos (ou vazio para exigir preenchimento)';
+      paramInp.placeholder = '000001, 000002';
+      paramInp.disabled = false;
     } else {
       paramLbl.textContent = 'Códigos (apenas números, separados por vírgula)';
       paramInp.placeholder = '5102, 6102, 5405';
@@ -1357,7 +1488,8 @@ async function renderRulesView() {
     let cfg = {};
     if (t === 'max_invoice_value') cfg = { max_value: Number(raw || 30000) };
     else if (t === 'max_item_discount_pct') cfg = { max_pct: Number(raw || 20) };
-    else if (t === 'tax_consistency') cfg = { tolerance: Number(raw || 0.5) };
+    else if (t === 'tax_consistency' || t === 'ibs_cbs_consistency') cfg = { tolerance: Number(raw || 0.5) };
+    else if (t === 'st_audit') cfg = { ncms: raw ? raw.split(/[\s,;]+/).filter(Boolean) : [], check_purchase: true, check_sale: true };
     else if (t === 'require_gtin') cfg = { validate_check_digit: true };
     else if (t === 'supplier_whitelist' || t === 'supplier_blacklist') {
       cfg = { cnpjs: raw.split(/[\s,;]+/).filter(Boolean) };
@@ -1475,6 +1607,46 @@ async function renderCompaniesView() {
               </select>
             </div>
           </div>
+          <div class="grid-2" style="gap:10px">
+            <div class="field">
+              <label>Regime Tributário</label>
+              <select id="comp-tax-regime">
+                <option value="lucro_real" selected>Lucro Real</option>
+                <option value="lucro_presumido">Lucro Presumido</option>
+                <option value="simples_nacional">Simples Nacional</option>
+                <option value="mei">MEI</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>CNAE Principal</label>
+              <input id="comp-cnae" placeholder="4711-3/02" />
+            </div>
+          </div>
+          <div class="grid-2" style="gap:10px">
+            <div class="field">
+              <label>Papel na ST (Subst. Tributária)</label>
+              <select id="comp-st-regime">
+                <option value="padrao" selected>Padrão (Analisar por NCM)</option>
+                <option value="substituto">Contribuinte Substituto</option>
+                <option value="substituido">Contribuinte Substituído</option>
+                <option value="nao_aplicavel">Não Aplicável</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Regime IBS / CBS</label>
+              <select id="comp-ibs-cbs">
+                <option value="transicao" selected>Transição (Reforma Tributária)</option>
+                <option value="padrao">Alíquota Padrão</option>
+                <option value="diferenciado">Alíquota Diferenciada / Reduzida</option>
+                <option value="isento">Isento / Imune</option>
+              </select>
+            </div>
+          </div>
+          <div class="row-gap" style="flex-wrap:wrap;gap:12px">
+            <label class="checkbox-item"><input id="comp-cred-icms" type="checkbox" checked /> Crédito ICMS</label>
+            <label class="checkbox-item"><input id="comp-cred-pis" type="checkbox" checked /> Crédito PIS/COFINS</label>
+            <label class="checkbox-item"><input id="comp-cred-ibscbs" type="checkbox" checked /> Crédito IBS/CBS</label>
+          </div>
           <div class="field">
             <label>Webhook ERP (opcional — notificado na entrada)</label>
             <input id="comp-webhook" placeholder="https://erp.empresa.com.br/webhook/fiscototal" />
@@ -1526,7 +1698,8 @@ async function renderCompaniesView() {
                 <tr>
                   <td>
                     <strong>${esc(c.razao_social)}</strong>
-                    <div class="mono muted-sm">${esc(fmtCnpj(c.cnpj))} | IE: ${esc(c.ie || '-')}</div>
+                    <div class="mono muted-sm">${esc(fmtCnpj(c.cnpj))} | IE: ${esc(c.ie || '-')} ${c.cnae_principal ? `| CNAE: ${esc(c.cnae_principal)}` : ''}</div>
+                    <div class="muted-sm">Regime: <strong>${esc(c.tax_regime || 'lucro_real')}</strong> | ST: ${esc(c.st_regime || 'padrao')} | IBS/CBS: ${esc(c.ibs_cbs_regime || 'transicao')}</div>
                   </td>
                   <td>${esc(c.uf)} / <span class="badge badge-neutral">${esc(c.sefaz_env)}</span></td>
                   <td>
@@ -1548,6 +1721,7 @@ async function renderCompaniesView() {
                     <div class="row-gap">
                       <button class="btn btn-primary btn-sm" data-sync-sefaz="${c.id}">Buscar na SEFAZ</button>
                       <button class="btn btn-outline btn-sm" data-sync-key="${c.id}" data-cname="${esc(c.razao_social)}">Buscar por Chave</button>
+                      <button class="btn btn-warning btn-sm" data-ncm-catalog="${c.id}">Matriz NCM/ClassTrib/ST</button>
                       <button class="btn btn-outline btn-sm" data-edit-company="${c.id}">Editar</button>
                     </div>
                   </td>
@@ -1603,6 +1777,13 @@ async function renderCompaniesView() {
           razao_social: document.getElementById('comp-razao').value,
           ie: document.getElementById('comp-ie').value,
           sefaz_env: document.getElementById('comp-env').value,
+          tax_regime: document.getElementById('comp-tax-regime').value,
+          cnae_principal: document.getElementById('comp-cnae').value || null,
+          st_regime: document.getElementById('comp-st-regime').value,
+          ibs_cbs_regime: document.getElementById('comp-ibs-cbs').value,
+          credit_icms_enabled: document.getElementById('comp-cred-icms').checked,
+          credit_pis_cofins_enabled: document.getElementById('comp-cred-pis').checked,
+          credit_ibs_cbs_enabled: document.getElementById('comp-cred-ibscbs').checked,
           erp_webhook_url: document.getElementById('comp-webhook').value || null,
         }),
       });
@@ -1730,6 +1911,50 @@ async function renderCompaniesView() {
               <option value="producao" ${c.sefaz_env === 'producao' ? 'selected' : ''}>Produção</option>
             </select>
           </div>
+          <div class="grid-2" style="gap:10px">
+            <div class="field">
+              <label>Regime Tributário</label>
+              <select id="ec-tax-regime">
+                <option value="lucro_real" ${(c.tax_regime || 'lucro_real') === 'lucro_real' ? 'selected' : ''}>Lucro Real</option>
+                <option value="lucro_presumido" ${c.tax_regime === 'lucro_presumido' ? 'selected' : ''}>Lucro Presumido</option>
+                <option value="simples_nacional" ${c.tax_regime === 'simples_nacional' ? 'selected' : ''}>Simples Nacional</option>
+                <option value="mei" ${c.tax_regime === 'mei' ? 'selected' : ''}>MEI</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>CNAE Principal</label>
+              <input id="ec-cnae" value="${esc(c.cnae_principal || '')}" placeholder="4711-3/02" />
+            </div>
+          </div>
+          <div class="grid-2" style="gap:10px">
+            <div class="field">
+              <label>Papel na ST</label>
+              <select id="ec-st-regime">
+                <option value="padrao" ${(c.st_regime || 'padrao') === 'padrao' ? 'selected' : ''}>Padrão (Por NCM)</option>
+                <option value="substituto" ${c.st_regime === 'substituto' ? 'selected' : ''}>Contribuinte Substituto</option>
+                <option value="substituido" ${c.st_regime === 'substituido' ? 'selected' : ''}>Contribuinte Substituído</option>
+                <option value="nao_aplicavel" ${c.st_regime === 'nao_aplicavel' ? 'selected' : ''}>Não Aplicável</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Regime IBS / CBS</label>
+              <select id="ec-ibs-cbs">
+                <option value="transicao" ${(c.ibs_cbs_regime || 'transicao') === 'transicao' ? 'selected' : ''}>Transição</option>
+                <option value="padrao" ${c.ibs_cbs_regime === 'padrao' ? 'selected' : ''}>Alíquota Padrão</option>
+                <option value="diferenciado" ${c.ibs_cbs_regime === 'diferenciado' ? 'selected' : ''}>Diferenciado</option>
+                <option value="isento" ${c.ibs_cbs_regime === 'isento' ? 'selected' : ''}>Isento</option>
+              </select>
+            </div>
+          </div>
+          <div class="row-gap" style="flex-wrap:wrap;gap:12px">
+            <label class="checkbox-item"><input id="ec-cred-icms" type="checkbox" ${c.credit_icms_enabled !== false ? 'checked' : ''} /> Crédito ICMS</label>
+            <label class="checkbox-item"><input id="ec-cred-pis" type="checkbox" ${c.credit_pis_cofins_enabled !== false ? 'checked' : ''} /> Crédito PIS/COFINS</label>
+            <label class="checkbox-item"><input id="ec-cred-ibscbs" type="checkbox" ${c.credit_ibs_cbs_enabled !== false ? 'checked' : ''} /> Crédito IBS/CBS</label>
+          </div>
+          <div class="field">
+            <label>Observações Fiscais da Empresa</label>
+            <textarea id="ec-notes" rows="2" placeholder="Ex.: Empresa varejista com direito a crédito presumido / ST na entrada...">${esc(c.fiscal_profile_notes || '')}</textarea>
+          </div>
           <div class="field">
             <label>Webhook ERP (opcional)</label>
             <input id="ec-webhook" value="${esc(c.erp_webhook_url || '')}" placeholder="https://erp.empresa.com.br/webhook/fiscototal" />
@@ -1748,6 +1973,14 @@ async function renderCompaniesView() {
               uf: document.getElementById('ec-uf').value,
               ie: document.getElementById('ec-ie').value,
               sefaz_env: document.getElementById('ec-env').value,
+              tax_regime: document.getElementById('ec-tax-regime').value,
+              cnae_principal: document.getElementById('ec-cnae').value || null,
+              st_regime: document.getElementById('ec-st-regime').value,
+              ibs_cbs_regime: document.getElementById('ec-ibs-cbs').value,
+              credit_icms_enabled: document.getElementById('ec-cred-icms').checked,
+              credit_pis_cofins_enabled: document.getElementById('ec-cred-pis').checked,
+              credit_ibs_cbs_enabled: document.getElementById('ec-cred-ibscbs').checked,
+              fiscal_profile_notes: document.getElementById('ec-notes').value || null,
               erp_webhook_url: document.getElementById('ec-webhook').value || null,
             }),
           });
@@ -1758,6 +1991,13 @@ async function renderCompaniesView() {
           toast(err.message, 'error');
         }
       });
+    });
+  });
+
+  main.querySelectorAll('[data-ncm-catalog]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const c = companies.find((x) => x.id === Number(b.dataset.ncmCatalog));
+      if (c) openNcmCatalogModal(c);
     });
   });
 
@@ -1808,6 +2048,145 @@ async function renderCompaniesView() {
         };
         reader.readAsDataURL(file);
       });
+    });
+  });
+}
+
+async function openNcmCatalogModal(company) {
+  const res = await api(`/api/companies/${company.id}/ncm-catalog`);
+  const items = res.items || [];
+
+  openModal(
+    `Matriz Fiscal NCM / ClassTrib / ST — ${company.razao_social}`,
+    `
+    <div class="stack-md">
+      <div class="alert alert-info">
+        Cadastre os NCMs parametrizados desta empresa para auditoria automática de <strong>ST na Compra</strong>, <strong>ST na Venda</strong>, <strong>cClassTrib</strong> e alíquotas de <strong>IBS / CBS</strong>.
+      </div>
+      <form id="ncm-cat-form" class="stack-sm" style="border:1px solid var(--border);padding:12px;border-radius:8px">
+        <div class="grid-3" style="gap:10px">
+          <div class="field">
+            <label>NCM (ou prefixo)</label>
+            <input id="cat-ncm" required placeholder="22021000" maxlength="10" />
+          </div>
+          <div class="field">
+            <label>CEST</label>
+            <input id="cat-cest" placeholder="0300700" maxlength="10" />
+          </div>
+          <div class="field">
+            <label>cClassTrib (IBS/CBS)</label>
+            <input id="cat-classtrib" placeholder="000001" maxlength="20" />
+          </div>
+        </div>
+        <div class="field">
+          <label>Descrição / Produto</label>
+          <input id="cat-desc" placeholder="Ex.: Bebidas sujeitas a ST / Mercadoria revenda" />
+        </div>
+        <div class="grid-4" style="gap:10px">
+          <div class="field">
+            <label>CST/CSOSN Compra</label>
+            <input id="cat-cst-in" placeholder="010 ou 060" maxlength="6" />
+          </div>
+          <div class="field">
+            <label>CST/CSOSN Venda</label>
+            <input id="cat-cst-out" placeholder="060 ou 500" maxlength="6" />
+          </div>
+          <div class="field">
+            <label>Alíq. IBS (%)</label>
+            <input id="cat-ibs" type="number" step="0.01" value="0" />
+          </div>
+          <div class="field">
+            <label>Alíq. CBS (%)</label>
+            <input id="cat-cbs" type="number" step="0.01" value="0" />
+          </div>
+        </div>
+        <div class="row-gap" style="flex-wrap:wrap;gap:14px">
+          <label class="checkbox-item"><input id="cat-st-in" type="checkbox" /> Compra com direito/exigência de ST</label>
+          <label class="checkbox-item"><input id="cat-st-out" type="checkbox" /> Venda sujeita a ST</label>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Salvar NCM na Matriz</button>
+      </form>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>NCM / CEST</th>
+              <th>cClassTrib</th>
+              <th>ST Compra</th>
+              <th>ST Venda</th>
+              <th>IBS / CBS %</th>
+              <th>Ação</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              items.length === 0
+                ? '<tr><td colspan="6" class="muted-sm">Nenhum NCM cadastrado na matriz desta empresa.</td></tr>'
+                : items
+                    .map(
+                      (it) => `
+                  <tr>
+                    <td>
+                      <strong class="mono">${esc(it.ncm)}</strong>
+                      ${it.cest ? `<span class="muted-sm mono">CEST ${esc(it.cest)}</span>` : ''}
+                      <div class="muted-sm">${esc(it.description || '')}</div>
+                    </td>
+                    <td class="mono">${esc(it.c_class_trib || '-')}</td>
+                    <td>${it.st_purchase_expected ? '<span class="badge badge-pronta_entrada">Exige ST</span>' : '<span class="muted-sm">Não</span>'} ${it.expected_cst_csosn_purchase ? `<div class="mono muted-sm">CST ${esc(it.expected_cst_csosn_purchase)}</div>` : ''}</td>
+                    <td>${it.st_sale_expected ? '<span class="badge badge-em_analise">Exige ST</span>' : '<span class="muted-sm">Não</span>'} ${it.expected_cst_csosn_sale ? `<div class="mono muted-sm">CST ${esc(it.expected_cst_csosn_sale)}</div>` : ''}</td>
+                    <td class="mono">${Number(it.ibs_rate || 0).toFixed(2)}% / ${Number(it.cbs_rate || 0).toFixed(2)}%</td>
+                    <td><button class="btn btn-danger btn-sm" data-del-ncm="${it.id}">Remover</button></td>
+                  </tr>
+                `
+                    )
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `,
+    true
+  );
+
+  attachDigitsMask(document.getElementById('cat-ncm'), 8);
+  attachDigitsMask(document.getElementById('cat-cest'), 7);
+
+  document.getElementById('ncm-cat-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/api/companies/${company.id}/ncm-catalog`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ncm: document.getElementById('cat-ncm').value,
+          cest: document.getElementById('cat-cest').value,
+          c_class_trib: document.getElementById('cat-classtrib').value,
+          description: document.getElementById('cat-desc').value,
+          expected_cst_csosn_purchase: document.getElementById('cat-cst-in').value,
+          expected_cst_csosn_sale: document.getElementById('cat-cst-out').value,
+          ibs_rate: Number(document.getElementById('cat-ibs').value || 0),
+          cbs_rate: Number(document.getElementById('cat-cbs').value || 0),
+          st_purchase_expected: document.getElementById('cat-st-in').checked,
+          st_sale_expected: document.getElementById('cat-st-out').checked,
+        }),
+      });
+      toast('NCM salvo na matriz fiscal!', 'success');
+      await openNcmCatalogModal(company);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.querySelectorAll('[data-del-ncm]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/companies/${company.id}/ncm-catalog/${btn.dataset.delNcm}`, { method: 'DELETE' });
+        toast('Item removido da matriz.', 'info');
+        await openNcmCatalogModal(company);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
 }
@@ -1905,12 +2284,18 @@ async function renderUsersView() {
                     <td><span class="badge ${u.active ? 'badge-pronta_entrada' : 'badge-danger'}">${u.active ? 'Ativo' : 'Inativo'}</span></td>
                     <td>
                       <div class="row-gap">
+                        <button class="btn btn-outline btn-sm" data-edit-user="${u.id}">Editar</button>
                         ${
                           u.role !== 'admin'
                             ? `<button class="btn btn-outline btn-sm" data-edit-access="${u.id}">Gerenciar CNPJs</button>`
                             : ''
                         }
-                        <button class="btn btn-outline btn-sm" data-toggle-user="${u.id}">${u.active ? 'Desativar' : 'Ativar'}</button>
+                        ${
+                          u.id !== state.user.id
+                            ? `<button class="btn btn-outline btn-sm" data-toggle-user="${u.id}">${u.active ? 'Desativar' : 'Ativar'}</button>
+                               <button class="btn btn-danger btn-sm" data-delete-user="${u.id}">Excluir</button>`
+                            : ''
+                        }
                       </div>
                     </td>
                   </tr>
@@ -1949,6 +2334,109 @@ async function renderUsersView() {
     b.addEventListener('click', async () => {
       try {
         await api(`/api/users/${b.dataset.toggleUser}/toggle`, { method: 'PATCH' });
+        await renderUsersView();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  main.querySelectorAll('[data-edit-user]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const target = users.find((u) => u.id === Number(b.dataset.editUser));
+      if (!target) return;
+      const currentIds = new Set((target.companies || []).map((c) => c.id));
+      const canEditRole = isAdmin && target.id !== state.user.id;
+      openModal(
+        `Editar Usuário — ${target.name}`,
+        `
+        <form id="edit-user-form" class="stack-md">
+          <div class="field">
+            <label for="eu-name">Nome completo</label>
+            <input id="eu-name" required value="${esc(target.name)}" />
+          </div>
+          <div class="field">
+            <label for="eu-email">E-mail de acesso</label>
+            <input id="eu-email" type="email" required value="${esc(target.email)}" />
+          </div>
+          <div class="field">
+            <label for="eu-pass">Nova senha (opcional — deixe em branco para manter)</label>
+            <input id="eu-pass" type="password" minlength="6" placeholder="Mínimo 6 caracteres se desejar alterar" />
+          </div>
+          ${
+            canEditRole
+              ? `<div class="field">
+                  <label for="eu-role">Perfil</label>
+                  <select id="eu-role">
+                    <option value="company_user" ${target.role === 'company_user' ? 'selected' : ''}>Usuário da Empresa (Operação)</option>
+                    <option value="accountant" ${target.role === 'accountant' ? 'selected' : ''}>Contador / Fiscal</option>
+                    <option value="admin" ${target.role === 'admin' ? 'selected' : ''}>Administrador</option>
+                  </select>
+                </div>`
+              : `<div class="muted-sm">Perfil atual: <strong>${esc(ROLE_LABELS[target.role] || target.role)}</strong></div>`
+          }
+          <div class="field" id="eu-companies-wrap" style="${target.role === 'admin' ? 'display:none' : ''}">
+            <label>Empresas (CNPJs) Permitidas</label>
+            <div class="checkbox-list" id="eu-companies">
+              ${companies
+                .map(
+                  (c) => `
+                  <label class="checkbox-item">
+                    <input type="checkbox" value="${c.id}" ${currentIds.has(c.id) ? 'checked' : ''} />
+                    <span>${esc(c.razao_social)} (${esc(fmtCnpj(c.cnpj))})</span>
+                  </label>
+                `
+                )
+                .join('')}
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary">Salvar Alterações</button>
+        </form>
+      `
+      );
+      const roleSel = document.getElementById('eu-role');
+      const compWrap = document.getElementById('eu-companies-wrap');
+      if (roleSel && compWrap) {
+        roleSel.addEventListener('change', () => {
+          compWrap.style.display = roleSel.value === 'admin' ? 'none' : '';
+        });
+      }
+      document.getElementById('edit-user-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const selectedRole = roleSel ? roleSel.value : target.role;
+        const passVal = document.getElementById('eu-pass').value;
+        const ids = Array.from(document.querySelectorAll('#eu-companies input:checked')).map((i) => Number(i.value));
+        try {
+          await api(`/api/users/${target.id}`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              name: document.getElementById('eu-name').value,
+              email: document.getElementById('eu-email').value,
+              password: passVal ? passVal : undefined,
+              role: canEditRole ? selectedRole : undefined,
+              company_ids: selectedRole === 'admin' ? [] : ids,
+            }),
+          });
+          toast('Usuário atualizado com sucesso!', 'success');
+          closeModal();
+          await renderUsersView();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    });
+  });
+
+  main.querySelectorAll('[data-delete-user]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const target = users.find((u) => u.id === Number(b.dataset.deleteUser));
+      if (!target) return;
+      if (!window.confirm(`Deseja realmente excluir o usuário "${target.name}" (${target.email})? Esta ação não pode ser desfeita.`)) {
+        return;
+      }
+      try {
+        await api(`/api/users/${target.id}`, { method: 'DELETE' });
+        toast('Usuário excluído com sucesso!', 'success');
         await renderUsersView();
       } catch (err) {
         toast(err.message, 'error');
@@ -2001,26 +2489,205 @@ async function renderUsersView() {
   });
 }
 
+async function openNcmCatalogModal(company) {
+  const res = await api(`/api/companies/${company.id}/ncm-catalog`);
+  const items = res.items || [];
+
+  openModal(
+    `Matriz Fiscal NCM / ClassTrib / ST — ${company.razao_social}`,
+    `
+    <div class="stack-md">
+      <div class="alert alert-info">
+        Cadastre os NCMs parametrizados desta empresa para auditoria automática de <strong>ST na Compra</strong>, <strong>ST na Venda</strong>, <strong>cClassTrib</strong> e alíquotas de <strong>IBS / CBS</strong>.
+      </div>
+      <form id="ncm-cat-form" class="stack-sm" style="border:1px solid var(--border);padding:12px;border-radius:8px">
+        <div class="grid-3" style="gap:10px">
+          <div class="field">
+            <label>NCM (ou prefixo)</label>
+            <input id="cat-ncm" required placeholder="22021000" maxlength="10" />
+          </div>
+          <div class="field">
+            <label>CEST</label>
+            <input id="cat-cest" placeholder="0300700" maxlength="10" />
+          </div>
+          <div class="field">
+            <label>cClassTrib (IBS/CBS)</label>
+            <input id="cat-classtrib" placeholder="000001" maxlength="20" />
+          </div>
+        </div>
+        <div class="field">
+          <label>Descrição / Produto</label>
+          <input id="cat-desc" placeholder="Ex.: Bebidas sujeitas a ST / Mercadoria revenda" />
+        </div>
+        <div class="grid-4" style="gap:10px">
+          <div class="field">
+            <label>CST/CSOSN Compra</label>
+            <input id="cat-cst-in" placeholder="010 ou 060" maxlength="6" />
+          </div>
+          <div class="field">
+            <label>CST/CSOSN Venda</label>
+            <input id="cat-cst-out" placeholder="060 ou 500" maxlength="6" />
+          </div>
+          <div class="field">
+            <label>Alíq. IBS (%)</label>
+            <input id="cat-ibs" type="number" step="0.01" value="0" />
+          </div>
+          <div class="field">
+            <label>Alíq. CBS (%)</label>
+            <input id="cat-cbs" type="number" step="0.01" value="0" />
+          </div>
+        </div>
+        <div class="row-gap" style="flex-wrap:wrap;gap:14px">
+          <label class="checkbox-item"><input id="cat-st-in" type="checkbox" /> Compra com direito/exigência de ST</label>
+          <label class="checkbox-item"><input id="cat-st-out" type="checkbox" /> Venda sujeita a ST</label>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Salvar NCM na Matriz</button>
+      </form>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>NCM / CEST</th>
+              <th>cClassTrib</th>
+              <th>ST Compra</th>
+              <th>ST Venda</th>
+              <th>IBS / CBS %</th>
+              <th>Ação</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              items.length === 0
+                ? '<tr><td colspan="6" class="muted-sm">Nenhum NCM cadastrado na matriz desta empresa.</td></tr>'
+                : items
+                    .map(
+                      (it) => `
+                  <tr>
+                    <td>
+                      <strong class="mono">${esc(it.ncm)}</strong>
+                      ${it.cest ? `<span class="muted-sm mono">CEST ${esc(it.cest)}</span>` : ''}
+                      <div class="muted-sm">${esc(it.description || '')}</div>
+                    </td>
+                    <td class="mono">${esc(it.c_class_trib || '-')}</td>
+                    <td>${it.st_purchase_expected ? '<span class="badge badge-pronta_entrada">Exige ST</span>' : '<span class="muted-sm">Não</span>'} ${it.expected_cst_csosn_purchase ? `<div class="mono muted-sm">CST ${esc(it.expected_cst_csosn_purchase)}</div>` : ''}</td>
+                    <td>${it.st_sale_expected ? '<span class="badge badge-em_analise">Exige ST</span>' : '<span class="muted-sm">Não</span>'} ${it.expected_cst_csosn_sale ? `<div class="mono muted-sm">CST ${esc(it.expected_cst_csosn_sale)}</div>` : ''}</td>
+                    <td class="mono">${Number(it.ibs_rate || 0).toFixed(2)}% / ${Number(it.cbs_rate || 0).toFixed(2)}%</td>
+                    <td><button class="btn btn-danger btn-sm" data-del-ncm="${it.id}">Remover</button></td>
+                  </tr>
+                `
+                    )
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `,
+    true
+  );
+
+  attachDigitsMask(document.getElementById('cat-ncm'), 8);
+  attachDigitsMask(document.getElementById('cat-cest'), 7);
+
+  document.getElementById('ncm-cat-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/api/companies/${company.id}/ncm-catalog`, {
+        method: 'POST',
+        body: JSON.stringify({
+          ncm: document.getElementById('cat-ncm').value,
+          cest: document.getElementById('cat-cest').value,
+          c_class_trib: document.getElementById('cat-classtrib').value,
+          description: document.getElementById('cat-desc').value,
+          expected_cst_csosn_purchase: document.getElementById('cat-cst-in').value,
+          expected_cst_csosn_sale: document.getElementById('cat-cst-out').value,
+          ibs_rate: Number(document.getElementById('cat-ibs').value || 0),
+          cbs_rate: Number(document.getElementById('cat-cbs').value || 0),
+          st_purchase_expected: document.getElementById('cat-st-in').checked,
+          st_sale_expected: document.getElementById('cat-st-out').checked,
+        }),
+      });
+      toast('NCM salvo na matriz fiscal!', 'success');
+      await openNcmCatalogModal(company);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.querySelectorAll('[data-del-ncm]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api(`/api/companies/${company.id}/ncm-catalog/${btn.dataset.delNcm}`, { method: 'DELETE' });
+        toast('Item removido da matriz.', 'info');
+        await openNcmCatalogModal(company);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+}
+
 // ==================== REPORTS & RANKINGS ====================
 async function renderReportsView() {
   setHeader(
-    'Relatórios, Rankings e Auditoria Fiscal',
-    'Rankings de NCM, Código de Barras (EAN/GTIN), Valores, Fornecedores e Comparativo Chegada vs Fiscal'
+    'Relatórios, Saldos Tributários e Auditoria Fiscal',
+    'Análise de Compras vs Vendas, Saldos de Créditos (ICMS, ST, PIS/COFINS, IBS, CBS), NCM e ClassTrib'
   );
 
   const qs = new URLSearchParams({
     company_id: state.selectedCompanyId,
     ...(state.reportFrom ? { from: state.reportFrom } : {}),
     ...(state.reportTo ? { to: state.reportTo } : {}),
+    ...(state.reportOpType ? { operation_type: state.reportOpType } : {}),
+    ...(state.reportNcm ? { ncm: state.reportNcm } : {}),
+    ...(state.reportClassTrib ? { c_class_trib: state.reportClassTrib } : {}),
+    ...(state.reportStFilter ? { st_filter: state.reportStFilter } : {}),
   });
   const data = await api(`/api/reports?${qs.toString()}`);
   state.lastReportData = data;
+  const bal = data.taxBalances || { compras: {}, vendas: {}, saldo: {} };
+
+  const fmtSaldo = (v) => {
+    const num = Number(v || 0);
+    const cls = num > 0 ? 'badge-pronta_entrada' : num < 0 ? 'badge-divergencia' : 'badge-neutral';
+    const label = num > 0 ? 'Credor' : num < 0 ? 'Devedor' : 'Zerado';
+    return `<strong class="mono">${fmtMoney(num)}</strong> <span class="badge ${cls}" style="font-size:10px">${label}</span>`;
+  };
 
   const main = document.getElementById('main-content');
   main.innerHTML = `
     <div class="card">
       <div class="card-header">
-        <div class="row-gap">
+        <h3>Saldos Tributários (Créditos em Compras vs Débitos em Vendas)</h3>
+        <span class="muted-sm">Compras: ${bal.compras.invoice_count || 0} NF(s) (${fmtMoney(bal.compras.total_value)}) | Vendas: ${bal.vendas.invoice_count || 0} NF(s) (${fmtMoney(bal.vendas.total_value)})</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Tributo</th>
+              <th>Créditos (Compras / Entradas)</th>
+              <th>Débitos (Vendas / Saídas)</th>
+              <th>Saldo Apurado (Crédito − Débito)</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>ICMS</strong></td><td class="mono">${fmtMoney(bal.compras.icms)}</td><td class="mono">${fmtMoney(bal.vendas.icms)}</td><td>${fmtSaldo(bal.saldo.icms)}</td></tr>
+            <tr><td><strong>ICMS-ST</strong></td><td class="mono">${fmtMoney(bal.compras.icms_st)}</td><td class="mono">${fmtMoney(bal.vendas.icms_st)}</td><td>${fmtSaldo(bal.saldo.icms_st)}</td></tr>
+            <tr><td><strong>IPI</strong></td><td class="mono">${fmtMoney(bal.compras.ipi)}</td><td class="mono">${fmtMoney(bal.vendas.ipi)}</td><td>${fmtSaldo(bal.saldo.ipi)}</td></tr>
+            <tr><td><strong>PIS</strong></td><td class="mono">${fmtMoney(bal.compras.pis)}</td><td class="mono">${fmtMoney(bal.vendas.pis)}</td><td>${fmtSaldo(bal.saldo.pis)}</td></tr>
+            <tr><td><strong>COFINS</strong></td><td class="mono">${fmtMoney(bal.compras.cofins)}</td><td class="mono">${fmtMoney(bal.vendas.cofins)}</td><td>${fmtSaldo(bal.saldo.cofins)}</td></tr>
+            <tr><td><strong>IBS (Reforma)</strong></td><td class="mono">${fmtMoney(bal.compras.ibs)}</td><td class="mono">${fmtMoney(bal.vendas.ibs)}</td><td>${fmtSaldo(bal.saldo.ibs)}</td></tr>
+            <tr><td><strong>CBS (Reforma)</strong></td><td class="mono">${fmtMoney(bal.compras.cbs)}</td><td class="mono">${fmtMoney(bal.vendas.cbs)}</td><td>${fmtSaldo(bal.saldo.cbs)}</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header" style="flex-wrap:wrap;gap:10px">
+        <div class="row-gap" style="flex-wrap:wrap;gap:10px">
           <div class="field">
             <label>De</label>
             <input id="rep-from" type="date" value="${esc(state.reportFrom)}" />
@@ -2029,16 +2696,43 @@ async function renderReportsView() {
             <label>Até</label>
             <input id="rep-to" type="date" value="${esc(state.reportTo)}" />
           </div>
+          <div class="field">
+            <label>Operação</label>
+            <select id="rep-op">
+              <option value="" ${!state.reportOpType ? 'selected' : ''}>Todas</option>
+              <option value="entrada" ${state.reportOpType === 'entrada' ? 'selected' : ''}>Compras (Entrada)</option>
+              <option value="saida" ${state.reportOpType === 'saida' ? 'selected' : ''}>Vendas (Saída)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>NCM</label>
+            <input id="rep-ncm" placeholder="Ex.: 2202" value="${esc(state.reportNcm)}" style="width:110px" />
+          </div>
+          <div class="field">
+            <label>ClassTrib</label>
+            <input id="rep-classtrib" placeholder="Ex.: 000001" value="${esc(state.reportClassTrib)}" style="width:110px" />
+          </div>
+          <div class="field">
+            <label>Situação ST</label>
+            <select id="rep-st">
+              <option value="" ${!state.reportStFilter ? 'selected' : ''}>Todas</option>
+              <option value="st_divergence" ${state.reportStFilter === 'st_divergence' ? 'selected' : ''}>Divergência de ST</option>
+              <option value="with_st" ${state.reportStFilter === 'with_st' ? 'selected' : ''}>Com ST</option>
+              <option value="without_st" ${state.reportStFilter === 'without_st' ? 'selected' : ''}>Sem ST</option>
+            </select>
+          </div>
           <button id="rep-apply" class="btn btn-primary btn-sm" style="align-self:flex-end">Filtrar</button>
         </div>
         <button id="rep-csv" class="btn btn-outline btn-sm">Exportar CSV</button>
       </div>
 
       <div class="tabs">
-        <button class="tab-btn ${state.reportSubTab === 'ncm' ? 'active' : ''}" data-rtab="ncm">Ranking NCM</button>
-        <button class="tab-btn ${state.reportSubTab === 'barcode' ? 'active' : ''}" data-rtab="barcode">Ranking Código de Barras</button>
+        <button class="tab-btn ${state.reportSubTab === 'st_audit' ? 'active' : ''}" data-rtab="st_audit">Auditoria ST (Compras/Vendas)</button>
+        <button class="tab-btn ${state.reportSubTab === 'ncm' ? 'active' : ''}" data-rtab="ncm">NCM & Créditos</button>
+        <button class="tab-btn ${state.reportSubTab === 'classtrib' ? 'active' : ''}" data-rtab="classtrib">ClassTrib, IBS & CBS</button>
+        <button class="tab-btn ${state.reportSubTab === 'barcode' ? 'active' : ''}" data-rtab="barcode">Código de Barras</button>
         <button class="tab-btn ${state.reportSubTab === 'values' ? 'active' : ''}" data-rtab="values">Ranking por Valores</button>
-        <button class="tab-btn ${state.reportSubTab === 'suppliers' ? 'active' : ''}" data-rtab="suppliers">Ranking por Fornecedor</button>
+        <button class="tab-btn ${state.reportSubTab === 'suppliers' ? 'active' : ''}" data-rtab="suppliers">Fornecedores / Emitentes</button>
         <button class="tab-btn ${state.reportSubTab === 'audit' ? 'active' : ''}" data-rtab="audit">Chegada vs Alterações Fiscais</button>
       </div>
 
@@ -2049,6 +2743,10 @@ async function renderReportsView() {
   document.getElementById('rep-apply').addEventListener('click', () => {
     state.reportFrom = document.getElementById('rep-from').value;
     state.reportTo = document.getElementById('rep-to').value;
+    state.reportOpType = document.getElementById('rep-op').value;
+    state.reportNcm = document.getElementById('rep-ncm').value;
+    state.reportClassTrib = document.getElementById('rep-classtrib').value;
+    state.reportStFilter = document.getElementById('rep-st').value;
     renderReportsView();
   });
 
@@ -2064,17 +2762,64 @@ async function renderReportsView() {
   const panel = document.getElementById('report-panel');
   const maxVal = (arr, field) => Math.max(1, ...arr.map((x) => Number(x[field] || 0)));
 
-  if (state.reportSubTab === 'ncm') {
+  if (state.reportSubTab === 'st_audit') {
+    const rows = data.stAuditItems || [];
+    const stBadge = (s) => {
+      if (s === 'COMPRA_SEM_ST_DEVIDO') return '<span class="badge badge-divergencia">Compra s/ ST (Deveria ter ST)</span>';
+      if (s === 'VENDA_SEM_ST_DEVIDO') return '<span class="badge badge-divergencia">Venda s/ ST (Deveria ter ST)</span>';
+      if (s === 'COM_ST') return '<span class="badge badge-pronta_entrada">Com ST</span>';
+      return '<span class="badge badge-neutral">Sem ST</span>';
+    };
+    panel.innerHTML = renderRankingTable(
+      ['NF-e / Op.', 'Emissão', 'Produto / Item', 'NCM / CST', 'ClassTrib', 'Valor Item', 'ICMS-ST', 'IBS / CBS', 'Auditoria ST', 'Ação'],
+      rows.map((r) => [
+        `<strong>#${esc(r.nfe_number)}</strong> <div><span class="badge ${r.operation_type === 'saida' ? 'badge-em_analise' : 'badge-neutral'}">${r.operation_type === 'saida' ? 'VENDA' : 'COMPRA'}</span></div>`,
+        fmtDate(r.issued_at),
+        `<strong>${esc(r.description)}</strong><div class="muted-sm">${esc(r.company_name)}</div>`,
+        `<span class="mono">${esc(r.ncm || '-')}</span><div class="muted-sm mono">CST: ${esc(r.cst_csosn || '-')}</div>`,
+        `<span class="mono">${esc(r.c_class_trib || '-')}</span>`,
+        fmtMoney(r.total_value),
+        `<strong class="mono">${fmtMoney(r.icms_st_value)}</strong>`,
+        `<div class="mono muted-sm">IBS: ${fmtMoney(r.ibs_value)}<br>CBS: ${fmtMoney(r.cbs_value)}</div>`,
+        stBadge(r.st_audit_status),
+        `<button class="btn btn-outline btn-sm" data-open-inv="${r.invoice_id}">Abrir NF</button>`,
+      ])
+    );
+    panel.querySelectorAll('[data-open-inv]').forEach((b) => {
+      b.addEventListener('click', () => openInvoiceModal(Number(b.dataset.openInv)));
+    });
+  } else if (state.reportSubTab === 'classtrib') {
+    const rows = data.classTribSummary || [];
+    const peak = maxVal(rows, 'total_value');
+    panel.innerHTML = renderRankingTable(
+      ['cClassTrib', 'CST IBS/CBS', 'Itens', 'NF-es', 'Compras', 'Vendas', 'IBS Total', 'CBS Total', 'Valor Total', 'Participação'],
+      rows.map((r) => [
+        `<strong class="mono">${esc(r.c_class_trib)}</strong>`,
+        `<span class="mono">${esc(r.ibscbs_cst)}</span>`,
+        r.item_occurrences,
+        r.invoice_count,
+        fmtMoney(r.purchase_value),
+        fmtMoney(r.sale_value),
+        `<strong class="mono">${fmtMoney(r.ibs_value)}</strong>`,
+        `<strong class="mono">${fmtMoney(r.cbs_value)}</strong>`,
+        `<strong>${fmtMoney(r.total_value)}</strong>`,
+        `<div class="bar-track"><div class="bar-fill" style="width:${(Number(r.total_value) / peak) * 100}%"></div></div>`,
+      ])
+    );
+  } else if (state.reportSubTab === 'ncm') {
     const rows = data.ncmRanking;
     const peak = maxVal(rows, 'total_value');
     panel.innerHTML = renderRankingTable(
-      ['NCM', 'Ocorrências', 'NF-es', 'Qtd Total', 'Ajustados pelo Fiscal', 'Valor Total', 'Participação'],
+      ['NCM', 'Itens (c/ ST / s/ ST)', 'Compras', 'Vendas', 'ICMS', 'ICMS-ST', 'PIS+COFINS', 'IBS + CBS', 'Valor Total', 'Participação'],
       rows.map((r) => [
         `<strong class="mono">${esc(r.ncm)}</strong>`,
-        r.item_occurrences,
-        r.invoice_count,
-        Number(r.total_quantity).toFixed(2),
-        r.adjusted_items,
+        `${r.item_occurrences} <span class="muted-sm">(${r.st_items_count || 0} / ${r.without_st_items_count || 0})</span>`,
+        fmtMoney(r.purchase_value),
+        fmtMoney(r.sale_value),
+        fmtMoney(r.icms_value),
+        fmtMoney(r.icms_st_value),
+        fmtMoney(r.pis_cofins_value),
+        fmtMoney(Number(r.ibs_value || 0) + Number(r.cbs_value || 0)),
         `<strong>${fmtMoney(r.total_value)}</strong>`,
         `<div class="bar-track"><div class="bar-fill" style="width:${(Number(r.total_value) / peak) * 100}%"></div></div>`,
       ])
@@ -2211,7 +2956,9 @@ function renderRankingTable(headers, rows) {
 function exportCurrentReportCsv(data) {
   const tab = state.reportSubTab;
   let rows = [];
-  if (tab === 'ncm') rows = data.ncmRanking;
+  if (tab === 'st_audit') rows = data.stAuditItems;
+  else if (tab === 'classtrib') rows = data.classTribSummary;
+  else if (tab === 'ncm') rows = data.ncmRanking;
   else if (tab === 'barcode') rows = data.barcodeRanking;
   else if (tab === 'values') rows = data.valueRanking;
   else if (tab === 'suppliers') rows = data.supplierRanking;

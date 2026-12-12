@@ -30,6 +30,14 @@ CREATE TABLE IF NOT EXISTS companies (
   last_sync_at TIMESTAMPTZ,
   erp_webhook_url TEXT,
   erp_api_key VARCHAR(120),
+  tax_regime VARCHAR(40) NOT NULL DEFAULT 'lucro_real',
+  cnae_principal VARCHAR(20),
+  st_regime VARCHAR(40) NOT NULL DEFAULT 'padrao',
+  ibs_cbs_regime VARCHAR(40) NOT NULL DEFAULT 'transicao',
+  credit_icms_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  credit_pis_cofins_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  credit_ibs_cbs_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  fiscal_profile_notes TEXT,
   active BOOLEAN NOT NULL DEFAULT TRUE,
   created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -63,7 +71,10 @@ CREATE TABLE IF NOT EXISTS business_rules (
       'supplier_blacklist',
       'uf_allowed',
       'tax_consistency',
-      'max_item_discount_pct'
+      'max_item_discount_pct',
+      'st_audit',
+      'classtrib_required',
+      'ibs_cbs_consistency'
     )
   ),
   config JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -97,7 +108,11 @@ CREATE TABLE IF NOT EXISTS invoices (
   total_ipi NUMERIC(14, 2) NOT NULL DEFAULT 0,
   total_pis NUMERIC(14, 2) NOT NULL DEFAULT 0,
   total_cofins NUMERIC(14, 2) NOT NULL DEFAULT 0,
+  total_ibs NUMERIC(14, 2) NOT NULL DEFAULT 0,
+  total_cbs NUMERIC(14, 2) NOT NULL DEFAULT 0,
+  total_is NUMERIC(14, 2) NOT NULL DEFAULT 0,
   total_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
+  operation_type VARCHAR(10) NOT NULL DEFAULT 'entrada' CHECK (operation_type IN ('entrada', 'saida')),
   status VARCHAR(30) NOT NULL DEFAULT 'divergencia' CHECK (
     status IN ('divergencia', 'em_analise', 'pronta_entrada', 'entrada_realizada')
   ),
@@ -135,9 +150,15 @@ CREATE TABLE IF NOT EXISTS invoice_items (
   discount_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
   icms_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
   icms_st_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
+  icms_st_bc NUMERIC(14, 2) NOT NULL DEFAULT 0,
+  icms_st_rate NUMERIC(7, 4) NOT NULL DEFAULT 0,
   ipi_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
   pis_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
   cofins_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
+  c_class_trib VARCHAR(20),
+  ibscbs_cst VARCHAR(10),
+  ibs_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
+  cbs_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
   original_ncm VARCHAR(10),
   original_cfop VARCHAR(6),
   original_cst_csosn VARCHAR(6),
@@ -197,3 +218,72 @@ CREATE INDEX IF NOT EXISTS idx_items_ncm ON invoice_items(company_id, ncm);
 CREATE INDEX IF NOT EXISTS idx_items_ean ON invoice_items(company_id, ean_gtin);
 CREATE INDEX IF NOT EXISTS idx_history_invoice ON invoice_history(invoice_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sync_company ON sefaz_sync_logs(company_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS company_ncm_catalog (
+  id SERIAL PRIMARY KEY,
+  company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  ncm VARCHAR(10) NOT NULL,
+  description VARCHAR(255),
+  cest VARCHAR(10),
+  c_class_trib VARCHAR(20),
+  st_purchase_expected BOOLEAN NOT NULL DEFAULT FALSE,
+  st_sale_expected BOOLEAN NOT NULL DEFAULT FALSE,
+  expected_cst_csosn_purchase VARCHAR(10),
+  expected_cst_csosn_sale VARCHAR(10),
+  ibs_rate NUMERIC(7, 4) NOT NULL DEFAULT 0,
+  cbs_rate NUMERIC(7, 4) NOT NULL DEFAULT 0,
+  credit_icms_pct NUMERIC(7, 4) NOT NULL DEFAULT 0,
+  credit_pis_cofins_pct NUMERIC(7, 4) NOT NULL DEFAULT 0,
+  notes TEXT,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (company_id, ncm)
+);
+
+-- Idempotent column migrations for existing databases
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS tax_regime VARCHAR(40) NOT NULL DEFAULT 'lucro_real';
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS cnae_principal VARCHAR(20);
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS st_regime VARCHAR(40) NOT NULL DEFAULT 'padrao';
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS ibs_cbs_regime VARCHAR(40) NOT NULL DEFAULT 'transicao';
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS credit_icms_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS credit_pis_cofins_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS credit_ibs_cbs_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS fiscal_profile_notes TEXT;
+
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS total_ibs NUMERIC(14, 2) NOT NULL DEFAULT 0;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS total_cbs NUMERIC(14, 2) NOT NULL DEFAULT 0;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS total_is NUMERIC(14, 2) NOT NULL DEFAULT 0;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS operation_type VARCHAR(10) NOT NULL DEFAULT 'entrada';
+
+ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS icms_st_bc NUMERIC(14, 2) NOT NULL DEFAULT 0;
+ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS icms_st_rate NUMERIC(7, 4) NOT NULL DEFAULT 0;
+ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS c_class_trib VARCHAR(20);
+ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS ibscbs_cst VARCHAR(10);
+ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS ibs_value NUMERIC(14, 2) NOT NULL DEFAULT 0;
+ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS cbs_value NUMERIC(14, 2) NOT NULL DEFAULT 0;
+
+ALTER TABLE business_rules DROP CONSTRAINT IF EXISTS business_rules_rule_type_check;
+ALTER TABLE business_rules ADD CONSTRAINT business_rules_rule_type_check CHECK (
+  rule_type IN (
+    'cfop_allowed',
+    'ncm_blocked',
+    'ncm_allowed',
+    'cst_csosn_allowed',
+    'max_invoice_value',
+    'require_gtin',
+    'supplier_whitelist',
+    'supplier_blacklist',
+    'uf_allowed',
+    'tax_consistency',
+    'max_item_discount_pct',
+    'st_audit',
+    'classtrib_required',
+    'ibs_cbs_consistency'
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_invoices_company_op ON invoices(company_id, operation_type);
+CREATE INDEX IF NOT EXISTS idx_items_classtrib ON invoice_items(company_id, c_class_trib);
+CREATE INDEX IF NOT EXISTS idx_ncm_catalog_company ON company_ncm_catalog(company_id, ncm);

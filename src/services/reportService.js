@@ -2,27 +2,66 @@
 
 const { query } = require('../db/pool');
 
-function buildFilters({ companyIds, from, to }) {
+const ST_CSTS_SQL = `('10','010','30','030','60','060','70','070','201','202','203','500')`;
+
+function buildFilters({ companyIds, from, to, operationType, ncm, cClassTrib, stFilter }) {
   const params = [companyIds];
-  let dateClause = '';
+  let invClause = '';
+  let itemClause = '';
+
   if (from) {
     params.push(new Date(from));
-    dateClause += ` AND i.issued_at >= $${params.length}`;
+    const idx = params.length;
+    invClause += ` AND i.issued_at >= $${idx}`;
   }
   if (to) {
     const end = new Date(to);
     end.setHours(23, 59, 59, 999);
     params.push(end);
-    dateClause += ` AND i.issued_at <= $${params.length}`;
+    const idx = params.length;
+    invClause += ` AND i.issued_at <= $${idx}`;
   }
-  return { params, dateClause };
+  if (operationType && (operationType === 'entrada' || operationType === 'saida')) {
+    params.push(operationType);
+    invClause += ` AND i.operation_type = $${params.length}`;
+  }
+  if (ncm && String(ncm).trim()) {
+    params.push(`${String(ncm).trim().replace(/\D/g, '')}%`);
+    const idx = params.length;
+    invClause += ` AND EXISTS (SELECT 1 FROM invoice_items it_n WHERE it_n.invoice_id = i.id AND it_n.ncm ILIKE $${idx})`;
+    itemClause += ` AND it.ncm ILIKE $${idx}`;
+  }
+  if (cClassTrib && String(cClassTrib).trim()) {
+    params.push(`${String(cClassTrib).trim()}%`);
+    const idx = params.length;
+    invClause += ` AND EXISTS (SELECT 1 FROM invoice_items it_c WHERE it_c.invoice_id = i.id AND COALESCE(it_c.c_class_trib, '') ILIKE $${idx})`;
+    itemClause += ` AND COALESCE(it.c_class_trib, '') ILIKE $${idx}`;
+  }
+  if (stFilter === 'with_st') {
+    invClause += ` AND EXISTS (SELECT 1 FROM invoice_items it_s WHERE it_s.invoice_id = i.id AND (it_s.icms_st_value > 0 OR it_s.cst_csosn IN ${ST_CSTS_SQL}))`;
+    itemClause += ` AND (it.icms_st_value > 0 OR it.cst_csosn IN ${ST_CSTS_SQL})`;
+  } else if (stFilter === 'without_st') {
+    invClause += ` AND EXISTS (SELECT 1 FROM invoice_items it_s WHERE it_s.invoice_id = i.id AND it_s.icms_st_value = 0 AND COALESCE(it_s.cst_csosn, '') NOT IN ${ST_CSTS_SQL})`;
+    itemClause += ` AND (it.icms_st_value = 0 AND COALESCE(it.cst_csosn, '') NOT IN ${ST_CSTS_SQL})`;
+  } else if (stFilter === 'st_divergence') {
+    invClause += ` AND i.divergences::text ILIKE '%st_audit%'`;
+  }
+
+  return { params, dateClause: invClause, itemClause };
 }
 
-async function getReports({ companyIds, from, to, limit = 25 }) {
+async function getReports({ companyIds, from, to, operationType, ncm, cClassTrib, stFilter, limit = 25 }) {
   if (!companyIds || companyIds.length === 0) {
     return {
       summary: { total_invoices: 0, total_value: 0, divergence_invoices: 0, adjusted_invoices: 0 },
+      taxBalances: {
+        compras: { invoice_count: 0, total_value: 0, icms: 0, icms_st: 0, ipi: 0, pis: 0, cofins: 0, ibs: 0, cbs: 0 },
+        vendas: { invoice_count: 0, total_value: 0, icms: 0, icms_st: 0, ipi: 0, pis: 0, cofins: 0, ibs: 0, cbs: 0 },
+        saldo: { icms: 0, icms_st: 0, ipi: 0, pis: 0, cofins: 0, ibs: 0, cbs: 0 },
+      },
       ncmRanking: [],
+      classTribSummary: [],
+      stAuditItems: [],
       barcodeRanking: [],
       valueRanking: [],
       valueBrackets: [],
@@ -31,7 +70,15 @@ async function getReports({ companyIds, from, to, limit = 25 }) {
     };
   }
 
-  const { params, dateClause } = buildFilters({ companyIds, from, to });
+  const { params, dateClause, itemClause } = buildFilters({
+    companyIds,
+    from,
+    to,
+    operationType,
+    ncm,
+    cClassTrib,
+    stFilter,
+  });
   const limitParamIdx = params.length + 1;
 
   const summaryRes = await query(
@@ -54,12 +101,134 @@ async function getReports({ companyIds, from, to, limit = 25 }) {
        COUNT(DISTINCT it.invoice_id)::int AS invoice_count,
        COALESCE(SUM(it.quantity), 0)::numeric(14,2) AS total_quantity,
        COALESCE(SUM(it.total_value), 0)::numeric(14,2) AS total_value,
+       COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS purchase_value,
+       COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS sale_value,
+       COALESCE(SUM(it.icms_value), 0)::numeric(14,2) AS icms_value,
+       COALESCE(SUM(it.icms_st_value), 0)::numeric(14,2) AS icms_st_value,
+       COALESCE(SUM(it.pis_value + it.cofins_value), 0)::numeric(14,2) AS pis_cofins_value,
+       COALESCE(SUM(it.ibs_value), 0)::numeric(14,2) AS ibs_value,
+       COALESCE(SUM(it.cbs_value), 0)::numeric(14,2) AS cbs_value,
+       COUNT(*) FILTER (WHERE it.icms_st_value > 0 OR it.cst_csosn IN ${ST_CSTS_SQL})::int AS st_items_count,
+       COUNT(*) FILTER (WHERE it.icms_st_value = 0 AND COALESCE(it.cst_csosn, '') NOT IN ${ST_CSTS_SQL})::int AS without_st_items_count,
        COUNT(*) FILTER (WHERE it.fiscal_adjusted)::int AS adjusted_items
      FROM invoice_items it
      JOIN invoices i ON i.id = it.invoice_id
-     WHERE i.company_id = ANY($1::int[]) ${dateClause}
+     WHERE i.company_id = ANY($1::int[]) ${dateClause} ${itemClause}
      GROUP BY COALESCE(NULLIF(it.ncm, ''), 'SEM NCM')
      ORDER BY total_value DESC
+     LIMIT $${limitParamIdx}`,
+    [...params, limit]
+  );
+
+  const balancesRes = await query(
+    `SELECT
+       i.operation_type,
+       COUNT(*)::int AS invoice_count,
+       COALESCE(SUM(i.total_value), 0)::numeric(14,2) AS total_value,
+       COALESCE(SUM(i.total_icms), 0)::numeric(14,2) AS icms,
+       COALESCE(SUM(i.total_icms_st), 0)::numeric(14,2) AS icms_st,
+       COALESCE(SUM(i.total_ipi), 0)::numeric(14,2) AS ipi,
+       COALESCE(SUM(i.total_pis), 0)::numeric(14,2) AS pis,
+       COALESCE(SUM(i.total_cofins), 0)::numeric(14,2) AS cofins,
+       COALESCE(SUM(i.total_ibs), 0)::numeric(14,2) AS ibs,
+       COALESCE(SUM(i.total_cbs), 0)::numeric(14,2) AS cbs
+     FROM invoices i
+     WHERE i.company_id = ANY($1::int[]) ${dateClause}
+     GROUP BY i.operation_type`,
+    params
+  );
+
+  const zeroBal = { invoice_count: 0, total_value: 0, icms: 0, icms_st: 0, ipi: 0, pis: 0, cofins: 0, ibs: 0, cbs: 0 };
+  const compras = { ...zeroBal };
+  const vendas = { ...zeroBal };
+  for (const row of balancesRes.rows) {
+    const target = row.operation_type === 'saida' ? vendas : compras;
+    target.invoice_count = Number(row.invoice_count || 0);
+    target.total_value = Number(row.total_value || 0);
+    target.icms = Number(row.icms || 0);
+    target.icms_st = Number(row.icms_st || 0);
+    target.ipi = Number(row.ipi || 0);
+    target.pis = Number(row.pis || 0);
+    target.cofins = Number(row.cofins || 0);
+    target.ibs = Number(row.ibs || 0);
+    target.cbs = Number(row.cbs || 0);
+  }
+  const taxBalances = {
+    compras,
+    vendas,
+    saldo: {
+      icms: Number((compras.icms - vendas.icms).toFixed(2)),
+      icms_st: Number((compras.icms_st - vendas.icms_st).toFixed(2)),
+      ipi: Number((compras.ipi - vendas.ipi).toFixed(2)),
+      pis: Number((compras.pis - vendas.pis).toFixed(2)),
+      cofins: Number((compras.cofins - vendas.cofins).toFixed(2)),
+      ibs: Number((compras.ibs - vendas.ibs).toFixed(2)),
+      cbs: Number((compras.cbs - vendas.cbs).toFixed(2)),
+    },
+  };
+
+  const classTribRes = await query(
+    `SELECT
+       COALESCE(NULLIF(it.c_class_trib, ''), 'SEM CLASSTRIB') AS c_class_trib,
+       COALESCE(NULLIF(it.ibscbs_cst, ''), '-') AS ibscbs_cst,
+       COUNT(*)::int AS item_occurrences,
+       COUNT(DISTINCT it.invoice_id)::int AS invoice_count,
+       COALESCE(SUM(it.total_value), 0)::numeric(14,2) AS total_value,
+       COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS purchase_value,
+       COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS sale_value,
+       COALESCE(SUM(it.ibs_value), 0)::numeric(14,2) AS ibs_value,
+       COALESCE(SUM(it.cbs_value), 0)::numeric(14,2) AS cbs_value
+     FROM invoice_items it
+     JOIN invoices i ON i.id = it.invoice_id
+     WHERE i.company_id = ANY($1::int[]) ${dateClause} ${itemClause}
+     GROUP BY COALESCE(NULLIF(it.c_class_trib, ''), 'SEM CLASSTRIB'), COALESCE(NULLIF(it.ibscbs_cst, ''), '-')
+     ORDER BY total_value DESC
+     LIMIT $${limitParamIdx}`,
+    [...params, limit]
+  );
+
+  const stAuditRes = await query(
+    `SELECT
+       i.id AS invoice_id,
+       i.nfe_number,
+       i.issued_at,
+       i.operation_type,
+       c.razao_social AS company_name,
+       i.supplier_name,
+       it.item_number,
+       it.description,
+       it.ncm,
+       it.cfop,
+       it.cst_csosn,
+       it.c_class_trib,
+       it.total_value,
+       it.icms_st_value,
+       it.ibs_value,
+       it.cbs_value,
+       cat.st_purchase_expected,
+       cat.st_sale_expected,
+       CASE
+         WHEN (it.icms_st_value > 0 OR it.cst_csosn IN ${ST_CSTS_SQL}) THEN 'COM_ST'
+         WHEN i.operation_type = 'entrada' AND COALESCE(cat.st_purchase_expected, FALSE) = TRUE THEN 'COMPRA_SEM_ST_DEVIDO'
+         WHEN i.operation_type = 'saida' AND COALESCE(cat.st_sale_expected, FALSE) = TRUE THEN 'VENDA_SEM_ST_DEVIDO'
+         ELSE 'SEM_ST'
+       END AS st_audit_status
+     FROM invoice_items it
+     JOIN invoices i ON i.id = it.invoice_id
+     JOIN companies c ON c.id = i.company_id
+     LEFT JOIN company_ncm_catalog cat
+       ON cat.company_id = i.company_id
+      AND cat.active = TRUE
+      AND it.ncm LIKE (cat.ncm || '%')
+     WHERE i.company_id = ANY($1::int[]) ${dateClause} ${itemClause}
+     ORDER BY
+       CASE
+         WHEN i.operation_type = 'entrada' AND COALESCE(cat.st_purchase_expected, FALSE) = TRUE AND it.icms_st_value = 0 AND COALESCE(it.cst_csosn, '') NOT IN ${ST_CSTS_SQL} THEN 0
+         WHEN i.operation_type = 'saida' AND COALESCE(cat.st_sale_expected, FALSE) = TRUE AND it.icms_st_value = 0 AND COALESCE(it.cst_csosn, '') NOT IN ${ST_CSTS_SQL} THEN 1
+         ELSE 2
+       END ASC,
+       i.issued_at DESC,
+       it.item_number ASC
      LIMIT $${limitParamIdx}`,
     [...params, limit]
   );
@@ -192,7 +361,10 @@ async function getReports({ companyIds, from, to, limit = 25 }) {
 
   return {
     summary: summaryRes.rows[0],
+    taxBalances,
     ncmRanking: ncmRes.rows,
+    classTribSummary: classTribRes.rows,
+    stAuditItems: stAuditRes.rows,
     barcodeRanking: barcodeRes.rows,
     valueRanking: valueRes.rows,
     valueBrackets: bracketsRes.rows,

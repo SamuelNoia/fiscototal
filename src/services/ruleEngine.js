@@ -15,12 +15,21 @@ function normalizeCodeList(list) {
   return list.map((s) => String(s).trim().toUpperCase()).filter(Boolean);
 }
 
+const ST_CSTS = new Set(['10', '010', '30', '030', '60', '060', '70', '070', '201', '202', '203', '500']);
+
+function itemHasSt(item) {
+  const cst = cleanDigits(item.cst_csosn);
+  return Number(item.icms_st_value || 0) > 0 || ST_CSTS.has(cst);
+}
+
 /**
  * Evaluates all active business rules configured by the accountant for a company
- * against a normalized invoice header + items.
+ * against a normalized invoice header + items, plus optional NCM/ClassTrib/ST catalog.
  */
-function evaluateBusinessRules(rules, invoiceData, items) {
+function evaluateBusinessRules(rules, invoiceData, items, options = {}) {
   const divergences = [];
+  const operationType = invoiceData.operation_type || 'entrada';
+  const ncmCatalog = Array.isArray(options.ncmCatalog) ? options.ncmCatalog : [];
 
   for (const rule of rules) {
     if (!rule.active) continue;
@@ -270,8 +279,187 @@ function evaluateBusinessRules(rules, invoiceData, items) {
         break;
       }
 
+      case 'st_audit': {
+        const targetNcms = normalizeCodeList(cfg.ncms || cfg.codes).map(cleanDigits).filter(Boolean);
+        const checkPurchase = cfg.check_purchase !== false;
+        const checkSale = cfg.check_sale !== false;
+        for (const it of items) {
+          const ncm = cleanDigits(it.ncm);
+          if (targetNcms.length > 0 && !targetNcms.some((p) => ncm.startsWith(p))) continue;
+          const shouldHaveSt =
+            (operationType === 'entrada' && checkPurchase) ||
+            (operationType === 'saida' && checkSale);
+          if (shouldHaveSt && !itemHasSt(it)) {
+            divergences.push({
+              rule_id: rule.id,
+              rule_name: rule.name,
+              rule_type: rule.rule_type,
+              severity,
+              item_number: it.item_number,
+              field: 'icms_st_value',
+              expected: 'ICMS-ST destacado ou CST/CSOSN de ST',
+              actual: `CST ${it.cst_csosn || 'vazio'} / ST R$ ${Number(it.icms_st_value || 0).toFixed(2)}`,
+              message: `Item ${it.item_number} (${it.description}, NCM ${ncm || 'vazio'}): ${operationType === 'saida' ? 'venda' : 'compra'} sem ST pela regra "${rule.name}".`,
+            });
+          }
+        }
+        break;
+      }
+
+      case 'classtrib_required': {
+        const allowed = normalizeCodeList(cfg.codes);
+        for (const it of items) {
+          const ct = String(it.c_class_trib || '').trim();
+          if (!ct || (allowed.length > 0 && !allowed.includes(ct.toUpperCase()))) {
+            divergences.push({
+              rule_id: rule.id,
+              rule_name: rule.name,
+              rule_type: rule.rule_type,
+              severity,
+              item_number: it.item_number,
+              field: 'c_class_trib',
+              expected: allowed.length > 0 ? `cClassTrib em [${allowed.join(', ')}]` : 'cClassTrib preenchido',
+              actual: ct || '(vazio)',
+              message: `Item ${it.item_number} (${it.description}): cClassTrib ${ct ? `"${ct}" não autorizado` : 'ausente'}.`,
+            });
+          }
+        }
+        break;
+      }
+
+      case 'ibs_cbs_consistency': {
+        const tolerance = Number(cfg.tolerance ?? 0.5);
+        for (const it of items) {
+          const bc = Number(it.ibscbs_bc || 0);
+          if (bc <= 0) continue;
+          const ibsCalc = (bc * Number(it.ibs_uf_rate || 0) + bc * Number(it.ibs_mun_rate || 0)) / 100;
+          const cbsCalc = (bc * Number(it.cbs_rate || 0)) / 100;
+          if (Math.abs(ibsCalc - Number(it.ibs_value || 0)) > tolerance || Math.abs(cbsCalc - Number(it.cbs_value || 0)) > tolerance) {
+            divergences.push({
+              rule_id: rule.id,
+              rule_name: rule.name,
+              rule_type: rule.rule_type,
+              severity,
+              item_number: it.item_number,
+              field: 'ibs_cbs',
+              expected: `IBS R$ ${ibsCalc.toFixed(2)} / CBS R$ ${cbsCalc.toFixed(2)}`,
+              actual: `IBS R$ ${Number(it.ibs_value || 0).toFixed(2)} / CBS R$ ${Number(it.cbs_value || 0).toFixed(2)}`,
+              message: `Item ${it.item_number} (${it.description}): divergência no cálculo de IBS/CBS sobre a base R$ ${bc.toFixed(2)}.`,
+            });
+          }
+        }
+        break;
+      }
+
       default:
         break;
+    }
+  }
+
+  // Automatic catalog audit (NCM, ST purchase/sale, cClassTrib, IBS/CBS)
+  if (ncmCatalog.length > 0) {
+    for (const it of items) {
+      const ncm = cleanDigits(it.ncm);
+      if (!ncm) continue;
+      const cat = ncmCatalog.find((c) => ncm.startsWith(cleanDigits(c.ncm)));
+      if (!cat) continue;
+
+      if (operationType === 'entrada' && cat.st_purchase_expected && !itemHasSt(it)) {
+        divergences.push({
+          rule_id: null,
+          rule_name: 'Auditoria ST (Compra)',
+          rule_type: 'st_audit',
+          severity: 'divergence',
+          item_number: it.item_number,
+          field: 'icms_st_value',
+          expected: 'Compra com ICMS-ST / CST de ST',
+          actual: `CST ${it.cst_csosn || 'vazio'} / ST R$ ${Number(it.icms_st_value || 0).toFixed(2)}`,
+          message: `Item ${it.item_number} (${it.description}, NCM ${ncm}): compra com direito/exigência de ST no cadastro da empresa, porém NF-e veio sem ST.`,
+        });
+      }
+
+      if (operationType === 'saida' && cat.st_sale_expected && !itemHasSt(it)) {
+        divergences.push({
+          rule_id: null,
+          rule_name: 'Auditoria ST (Venda)',
+          rule_type: 'st_audit',
+          severity: 'divergence',
+          item_number: it.item_number,
+          field: 'icms_st_value',
+          expected: 'Venda com ICMS-ST / CST de ST',
+          actual: `CST ${it.cst_csosn || 'vazio'} / ST R$ ${Number(it.icms_st_value || 0).toFixed(2)}`,
+          message: `Item ${it.item_number} (${it.description}, NCM ${ncm}): venda emitida sem ST, quando o cadastro fiscal prevê saída com Substituição Tributária.`,
+        });
+      }
+
+      const expectedCst = operationType === 'saida' ? cat.expected_cst_csosn_sale : cat.expected_cst_csosn_purchase;
+      if (expectedCst && cleanDigits(it.cst_csosn) !== cleanDigits(expectedCst)) {
+        divergences.push({
+          rule_id: null,
+          rule_name: 'CST/CSOSN Catálogo NCM',
+          rule_type: 'st_audit',
+          severity: 'warning',
+          item_number: it.item_number,
+          field: 'cst_csosn',
+          expected: `CST/CSOSN ${expectedCst}`,
+          actual: it.cst_csosn || '(vazio)',
+          message: `Item ${it.item_number} (${it.description}, NCM ${ncm}): CST/CSOSN "${it.cst_csosn || 'vazio'}" difere do parametrizado (${expectedCst}).`,
+        });
+      }
+
+      if (cat.c_class_trib) {
+        const actualCt = String(it.c_class_trib || '').trim();
+        const expectedCt = String(cat.c_class_trib).trim();
+        if (!actualCt || actualCt !== expectedCt) {
+          divergences.push({
+            rule_id: null,
+            rule_name: 'Auditoria cClassTrib',
+            rule_type: 'classtrib_required',
+            severity: actualCt ? 'divergence' : 'warning',
+            item_number: it.item_number,
+            field: 'c_class_trib',
+            expected: `cClassTrib ${expectedCt}`,
+            actual: actualCt || '(ausente)',
+            message: `Item ${it.item_number} (${it.description}, NCM ${ncm}): cClassTrib ${actualCt ? `"${actualCt}" diverge de "${expectedCt}"` : `ausente (esperado "${expectedCt}")`}.`,
+          });
+        }
+      }
+
+      const bc = Number(it.ibscbs_bc || 0);
+      if (bc > 0) {
+        if (Number(cat.ibs_rate || 0) > 0) {
+          const expIbs = (bc * Number(cat.ibs_rate)) / 100;
+          if (Math.abs(expIbs - Number(it.ibs_value || 0)) > 0.5) {
+            divergences.push({
+              rule_id: null,
+              rule_name: 'Auditoria IBS (Catálogo)',
+              rule_type: 'ibs_cbs_consistency',
+              severity: 'warning',
+              item_number: it.item_number,
+              field: 'ibs_value',
+              expected: `IBS R$ ${expIbs.toFixed(2)} (${Number(cat.ibs_rate).toFixed(2)}%)`,
+              actual: `IBS R$ ${Number(it.ibs_value || 0).toFixed(2)}`,
+              message: `Item ${it.item_number} (${it.description}, NCM ${ncm}): IBS R$ ${Number(it.ibs_value || 0).toFixed(2)} diverge da alíquota cadastrada (${Number(cat.ibs_rate).toFixed(2)}%).`,
+            });
+          }
+        }
+        if (Number(cat.cbs_rate || 0) > 0) {
+          const expCbs = (bc * Number(cat.cbs_rate)) / 100;
+          if (Math.abs(expCbs - Number(it.cbs_value || 0)) > 0.5) {
+            divergences.push({
+              rule_id: null,
+              rule_name: 'Auditoria CBS (Catálogo)',
+              rule_type: 'ibs_cbs_consistency',
+              severity: 'warning',
+              item_number: it.item_number,
+              field: 'cbs_value',
+              expected: `CBS R$ ${expCbs.toFixed(2)} (${Number(cat.cbs_rate).toFixed(2)}%)`,
+              actual: `CBS R$ ${Number(it.cbs_value || 0).toFixed(2)}`,
+              message: `Item ${it.item_number} (${it.description}, NCM ${ncm}): CBS R$ ${Number(it.cbs_value || 0).toFixed(2)} diverge da alíquota cadastrada (${Number(cat.cbs_rate).toFixed(2)}%).`,
+            });
+          }
+        }
+      }
     }
   }
 
