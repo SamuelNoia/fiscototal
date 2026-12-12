@@ -139,7 +139,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Acesse: **http://localhost:3000**
+Acesse: **http://localhost:3303**
 
 ---
 
@@ -171,7 +171,7 @@ Na primeira inicialização com banco vazio, o FiscoTotal cria apenas as duas co
 
 | Variável | Descrição | Padrão |
 | :--- | :--- | :--- |
-| `PORT` | Porta HTTP do servidor | `3000` |
+| `PORT` | Porta HTTP do servidor | `3303` |
 | `DATABASE_URL` | String de conexão PostgreSQL | `postgres://fiscototal:fiscototal_secret@postgres:5432/fiscototal` |
 | `SESSION_SECRET` | Segredo HMAC-SHA256 dos tokens de sessão | *(alterar em produção)* |
 | `CERT_ENCRYPTION_KEY` | Chave AES-256-GCM para certificados A1 `.pfx` | *(alterar em produção)* |

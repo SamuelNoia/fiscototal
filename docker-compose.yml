@@ -29,7 +29,7 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
-      PORT: 3000
+      PORT: 3303
       PGHOST: postgres
       PGPORT: 5432
       PGUSER: ${PGUSER:-fiscototal}
@@ -39,7 +39,7 @@ services:
       CERT_ENCRYPTION_KEY: ${CERT_ENCRYPTION_KEY:-fiscototal_32byte_aes_key_prod_26}
       SEFAZ_AUTO_SYNC_MINUTES: ${SEFAZ_AUTO_SYNC_MINUTES:-120}
     ports:
-      - "${PORT:-3000}:3000"
+      - "${PORT:-3303}:3303"
 
 volumes:
   fiscototal_pgdata:

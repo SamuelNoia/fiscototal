@@ -5,7 +5,7 @@ set -euo pipefail
 
 APP_DIR="${APP_DIR:-/opt/fiscototal-docker}"
 COMPOSE_URL="${COMPOSE_URL:-https://raw.githubusercontent.com/SamuelNoia/fiscototal/main/deploy/portainer-zimaos-stack.yml}"
-APP_PORT="${PORT:-3000}"
+APP_PORT="${PORT:-3303}"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "Execute este script como root (ex.: sudo bash install-docker.sh)."

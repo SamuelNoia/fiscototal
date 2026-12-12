@@ -68,7 +68,7 @@ Arquivo oficial pronto para importação direta:
 1. No painel do **ZimaOS / CasaOS**, abra **App Store → Import** (ou **Custom Install → Import Docker Compose**).
 2. Cole o conteúdo de [`deploy/portainer-zimaos-stack.yml`](../deploy/portainer-zimaos-stack.yml) (ou faça upload do arquivo).
 3. Ajuste as variáveis `PGPASSWORD`, `SESSION_SECRET` e `CERT_ENCRYPTION_KEY` se desejar e clique em **Install / Submit**.
-4. Acesse pela porta **`3000`**.
+4. Acesse pela porta **`3303`**.
 
 ### Instalar (Portainer)
 1. Acesse **Portainer → Stacks → + Add stack**.

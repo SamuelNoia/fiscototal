@@ -6,7 +6,7 @@ set -euo pipefail
 
 APP_DIR="${APP_DIR:-/opt/fiscototal}"
 REPO_URL="${REPO_URL:-https://github.com/SamuelNoia/fiscototal.git}"
-APP_PORT="${PORT:-3000}"
+APP_PORT="${PORT:-3303}"
 PG_USER="${PGUSER:-fiscototal}"
 PG_DB="${PGDATABASE:-fiscototal}"
 PG_PASS="${PGPASSWORD:-$(openssl rand -hex 16 2>/dev/null || date +%s%N | sha256sum | head -c 24)}"

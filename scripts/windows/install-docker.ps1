@@ -1,6 +1,6 @@
 ﻿param(
   [string]$InstallDir = "$env:USERPROFILE\FiscoTotal-Docker",
-  [int]$Port = 3000
+  [int]$Port = 3303
 )
 
 $ErrorActionPreference = "Stop"

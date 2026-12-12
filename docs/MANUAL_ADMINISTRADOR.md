@@ -36,7 +36,7 @@ Acesse **Auditoria Global** no menu lateral para inspecionar os últimos eventos
 - **Certificados A1 (`.pfx`)**: criptografados em repouso no PostgreSQL com `AES-256-GCM` derivado de `CERT_ENCRYPTION_KEY`.
 - **Recomendação de Produção**:
   - Defina valores fortes e únicos para `SESSION_SECRET` e `CERT_ENCRYPTION_KEY` no arquivo `.env` ou nas variáveis do container.
-  - Utilize proxy reverso com TLS/HTTPS (Nginx, Traefik ou Caddy) na frente da porta `3000`.
+  - Utilize proxy reverso com TLS/HTTPS (Nginx, Traefik ou Caddy) na frente da porta `3303`.
   - Não altere `CERT_ENCRYPTION_KEY` após cadastrar certificados A1 sem antes reenviar os arquivos `.pfx`.
 
 ---
