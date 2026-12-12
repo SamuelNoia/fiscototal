@@ -30,6 +30,12 @@ const {
 } = require('../services/invoiceService');
 const { syncCompanyWithSefaz, fetchInvoiceByAccessKey, simulateCompanyInvoices } = require('../services/sefazService');
 const { getReports } = require('../services/reportService');
+const {
+  getBackupStats,
+  createBackupArchive,
+  parseBackupBuffer,
+  restoreBackupArchive,
+} = require('../services/backupService');
 
 async function getUserCompanyIds(user) {
   if (user.role === 'admin') {
@@ -1047,13 +1053,60 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       return sendJson(res, 200, report);
     }
 
-    // ==================== ADMIN AUDIT & MANUALS ====================
+    // ==================== ADMIN AUDIT, BACKUP & MANUALS ====================
     if (pathname === '/api/admin/audit-logs' && method === 'GET') {
       requireRole(user, ['admin']);
       const logs = await query(
         'SELECT * FROM system_audit_logs ORDER BY created_at DESC LIMIT 150'
       );
       return sendJson(res, 200, { logs: logs.rows });
+    }
+
+    if (pathname === '/api/admin/backup/stats' && method === 'GET') {
+      requireRole(user, ['admin']);
+      const counts = await getBackupStats();
+      return sendJson(res, 200, { counts });
+    }
+
+    if (pathname === '/api/admin/backup/export' && method === 'GET') {
+      requireRole(user, ['admin']);
+      const { buffer, filename, meta } = await createBackupArchive(user);
+      await writeSystemAudit(user, 'BACKUP_EXPORTED', 'database', 'all', {
+        filename,
+        row_counts: meta.row_counts,
+        sha256: meta.sha256,
+      });
+      res.writeHead(200, {
+        'Content-Type': 'application/gzip',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Content-Length': buffer.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(buffer);
+    }
+
+    if (pathname === '/api/admin/backup/inspect' && method === 'POST') {
+      requireRole(user, ['admin']);
+      const body = await readJson(req, 100 * 1024 * 1024);
+      if (!body.archive_base64) {
+        return sendJson(res, 400, { error: 'Envie o arquivo de backup (.json.gz ou .json).' });
+      }
+      const rawB64 = String(body.archive_base64).replace(/^data:[^;]+;base64,/, '');
+      const buf = Buffer.from(rawB64, 'base64');
+      const parsed = parseBackupBuffer(buf);
+      return sendJson(res, 200, { ok: true, meta: parsed.meta });
+    }
+
+    if (pathname === '/api/admin/backup/restore' && method === 'POST') {
+      requireRole(user, ['admin']);
+      const body = await readJson(req, 100 * 1024 * 1024);
+      if (!body.archive_base64) {
+        return sendJson(res, 400, { error: 'Envie o arquivo de backup (.json.gz ou .json).' });
+      }
+      const rawB64 = String(body.archive_base64).replace(/^data:[^;]+;base64,/, '');
+      const buf = Buffer.from(rawB64, 'base64');
+      const result = await restoreBackupArchive(buf, user);
+      return sendJson(res, 200, result);
     }
 
     if (pathname === '/api/manuals' && method === 'GET') {

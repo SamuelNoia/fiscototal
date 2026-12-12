@@ -184,6 +184,7 @@ function getNavItems() {
   items.push({ id: 'reports', label: 'Relatórios & Rankings' });
   if (role === 'admin') {
     items.push({ id: 'admin_audit', label: 'Auditoria Global' });
+    items.push({ id: 'admin_backup', label: 'Backup & Restauração' });
   }
   items.push({ id: 'manuals', label: 'Manuais & Ajuda' });
   return items;
@@ -243,6 +244,7 @@ async function navigate(tab) {
     else if (tab === 'users') await renderUsersView();
     else if (tab === 'reports') await renderReportsView();
     else if (tab === 'admin_audit') await renderAdminAuditView();
+    else if (tab === 'admin_backup') await renderBackupView();
     else if (tab === 'manuals') await renderManualsView();
   } catch (err) {
     main.innerHTML = `<div class="alert alert-danger">${esc(err.message)}</div>`;
@@ -2264,6 +2266,117 @@ async function renderAdminAuditView() {
       </div>
     </div>
   `;
+}
+
+// ==================== ADMIN BACKUP & RESTORE VIEW ====================
+async function renderBackupView() {
+  setHeader(
+    'Backup & Restauração do Banco de Dados',
+    'Exporte uma cópia completa comprimida (.json.gz) com verificação SHA-256 ou restaure um backup anterior'
+  );
+  const { counts } = await api('/api/admin/backup/stats');
+
+  const main = document.getElementById('main-content');
+  main.innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi-card"><div class="kpi-label">Empresas (CNPJs)</div><div class="kpi-value">${counts.companies || 0}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Usuários</div><div class="kpi-value">${counts.users || 0}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Regras de Negócio</div><div class="kpi-value">${counts.business_rules || 0}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Notas Fiscais</div><div class="kpi-value">${counts.invoices || 0}</div><div class="kpi-sub">${counts.invoice_items || 0} item(ns) | ${counts.invoice_history || 0} evento(s)</div></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card stack-md">
+        <div class="card-header"><h3>Exportar Backup Completo</h3></div>
+        <div class="alert alert-info">
+          O backup inclui <strong>empresas, certificados digitais A1 criptografados, usuários, vínculos de CNPJ, regras de negócio, notas fiscais (com XML original), itens, histórico de auditoria e logs SEFAZ</strong>, compactado em <code>.json.gz</code> com assinatura de integridade <strong>SHA-256</strong>.
+        </div>
+        <button id="backup-download-btn" class="btn btn-primary">Baixar Backup Completo (.json.gz)</button>
+      </div>
+
+      <div class="card stack-md">
+        <div class="card-header"><h3>Restaurar Backup</h3></div>
+        <div class="alert alert-warning">
+          <strong>Atenção:</strong> A restauração substitui os dados atuais pelos do arquivo enviado dentro de uma transação atômica (se ocorrer qualquer erro ou arquivo corrompido, nada é alterado).
+        </div>
+        <div class="field">
+          <label for="backup-file">Selecionar arquivo de backup (.json.gz ou .json)</label>
+          <input id="backup-file" type="file" accept=".gz,.json,application/gzip,application/json" />
+        </div>
+        <div id="backup-preview-box"></div>
+        <button id="backup-restore-btn" class="btn btn-danger" disabled>Restaurar Banco de Dados Agora</button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('backup-download-btn').addEventListener('click', () => {
+    window.open('/api/admin/backup/export', '_blank');
+    toast('Download do backup completo iniciado!', 'success');
+  });
+
+  let loadedBase64 = null;
+  const fileInp = document.getElementById('backup-file');
+  const previewBox = document.getElementById('backup-preview-box');
+  const restoreBtn = document.getElementById('backup-restore-btn');
+
+  fileInp.addEventListener('change', () => {
+    const file = fileInp.files[0];
+    loadedBase64 = null;
+    restoreBtn.disabled = true;
+    previewBox.innerHTML = '';
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        previewBox.innerHTML = '<div class="muted-sm">Validando integridade SHA-256 do backup...</div>';
+        const res = await api('/api/admin/backup/inspect', {
+          method: 'POST',
+          body: JSON.stringify({ archive_base64: reader.result }),
+        });
+        loadedBase64 = reader.result;
+        const m = res.meta;
+        const rc = m.row_counts || {};
+        previewBox.innerHTML = `
+          <div class="alert alert-success">
+            <strong>Backup íntegro e válido (SHA-256 verificado)!</strong><br/>
+            Data do backup: ${fmtDate(m.created_at)} | Versão: ${esc(m.app_version || '-')}<br/>
+            Empresas: <strong>${rc.companies || 0}</strong> | Usuários: <strong>${rc.users || 0}</strong> | Regras: <strong>${rc.business_rules || 0}</strong> | NF-es: <strong>${rc.invoices || 0}</strong> (${rc.invoice_items || 0} itens)
+          </div>
+        `;
+        restoreBtn.disabled = false;
+      } catch (err) {
+        previewBox.innerHTML = `<div class="alert alert-danger">${esc(err.message)}</div>`;
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+
+  restoreBtn.addEventListener('click', async () => {
+    if (!loadedBase64) return;
+    if (!window.confirm('Tem certeza que deseja substituir os dados atuais pelos dados deste arquivo de backup?')) {
+      return;
+    }
+    try {
+      restoreBtn.disabled = true;
+      restoreBtn.textContent = 'Restaurando...';
+      const res = await api('/api/admin/backup/restore', {
+        method: 'POST',
+        body: JSON.stringify({ archive_base64: loadedBase64 }),
+      });
+      const rc = res.restored_counts || {};
+      toast(`Restauração concluída: ${rc.companies || 0} empresa(s), ${rc.invoices || 0} NF-e(s)!`, 'success');
+      const me = await api('/api/auth/me');
+      state.user = me.user;
+      state.companies = me.companies;
+      renderCompanySelector();
+      await renderBackupView();
+    } catch (err) {
+      toast(err.message, 'error');
+      restoreBtn.disabled = false;
+      restoreBtn.textContent = 'Restaurar Banco de Dados Agora';
+    }
+  });
 }
 
 // ==================== MANUALS VIEW ====================

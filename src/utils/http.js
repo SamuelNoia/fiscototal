@@ -35,8 +35,8 @@ function readBody(req, maxBytes = 15 * 1024 * 1024) {
   });
 }
 
-async function readJson(req) {
-  const buf = await readBody(req);
+async function readJson(req, maxBytes = 15 * 1024 * 1024) {
+  const buf = await readBody(req, maxBytes);
   if (!buf.length) return {};
   try {
     return JSON.parse(buf.toString('utf8'));

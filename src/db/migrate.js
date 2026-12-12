@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const { pool } = require('./pool');
 
-async function waitForDatabase(maxAttempts = 15, delayMs = 2000) {
+async function waitForDatabase(maxAttempts = 30, delayMs = 2000) {
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
       await pool.query('SELECT 1');

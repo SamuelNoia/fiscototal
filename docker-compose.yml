@@ -2,7 +2,10 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: fiscototal-postgres
+    hostname: postgres
     restart: unless-stopped
+    networks:
+      - fiscototal_net
     environment:
       POSTGRES_USER: ${PGUSER:-fiscototal}
       POSTGRES_PASSWORD: ${PGPASSWORD:-fiscototal_secret}
@@ -24,6 +27,8 @@ services:
     image: ghcr.io/samuelnoia/fiscototal:latest
     container_name: fiscototal-app
     restart: unless-stopped
+    networks:
+      - fiscototal_net
     depends_on:
       postgres:
         condition: service_healthy
@@ -43,3 +48,7 @@ services:
 
 volumes:
   fiscototal_pgdata:
+
+networks:
+  fiscototal_net:
+    driver: bridge

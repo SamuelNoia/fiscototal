@@ -197,3 +197,23 @@ test('Extended NF-e XML extracts IBS/CBS/cClassTrib, billing duplicates, and fre
   assert.equal(pdfText.includes('REFORMA TRIBUT'), true);
   assert.equal(pdfText.includes('cClassTrib 000001'), true);
 });
+
+test('Backup archive parser validates SHA-256 integrity and rejects tampering', () => {
+  const zlib = require('zlib');
+  const crypto = require('crypto');
+  const { parseBackupBuffer, BACKUP_FORMAT } = require('../src/services/backupService');
+
+  const data = { users: [{ id: 1, email: 'admin@fiscototal.com.br' }], companies: [] };
+  const sha256 = crypto.createHash('sha256').update(JSON.stringify(data)).digest('hex');
+  const payload = {
+    meta: { format: BACKUP_FORMAT, app_version: '1.1.0', created_at: new Date().toISOString(), row_counts: { users: 1 }, sha256 },
+    data,
+  };
+  const gz = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const parsed = parseBackupBuffer(gz);
+  assert.equal(parsed.data.users[0].email, 'admin@fiscototal.com.br');
+
+  const tampered = { ...payload, data: { users: [{ id: 1, email: 'hacker@test' }], companies: [] } };
+  const gzBad = zlib.gzipSync(Buffer.from(JSON.stringify(tampered), 'utf8'));
+  assert.throws(() => parseBackupBuffer(gzBad), /SHA-256/);
+});

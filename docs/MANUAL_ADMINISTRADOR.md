@@ -41,7 +41,20 @@ Acesse **Auditoria Global** no menu lateral para inspecionar os últimos eventos
 
 ---
 
-## 5. Administração de Banco e Imagem Docker
+## 5. Backup e Restauração pela Interface Web
+
+Na aba **Backup & Restauração** (exclusiva para o perfil **Administrador**):
+
+1. **Exportar Backup Completo**:
+   - Clique em **Baixar Backup Completo (.json.gz)** para baixar uma cópia compactada de todas as tabelas do PostgreSQL (empresas, certificados A1 criptografados, usuários, vínculos de acesso, regras de negócio, notas fiscais com XML original, itens, histórico de alterações e logs), protegida por hash de integridade **SHA-256**.
+2. **Restaurar Backup**:
+   - Selecione o arquivo `.json.gz` (ou `.json`). O sistema valida automaticamente o formato e o hash SHA-256 e exibe um resumo com a quantidade de registros antes de confirmar.
+   - Clique em **Restaurar Banco de Dados Agora** para aplicar os dados dentro de uma transação atômica no PostgreSQL (em caso de erro, nenhuma alteração parcial é aplicada).
+   - **Importante**: Ao restaurar em outro servidor, mantenha a mesma variável `CERT_ENCRYPTION_KEY` para que os certificados digitais A1 `.pfx` continuem descriptografáveis.
+
+---
+
+## 6. Administração de Banco e Imagem Docker
 
 - **Imagem oficial no GHCR**: `ghcr.io/samuelnoia/fiscototal:latest`
 - **Banco de Dados**: PostgreSQL 16 com volume persistente `fiscototal_pgdata` definido em `docker-compose.yml`.
