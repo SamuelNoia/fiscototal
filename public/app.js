@@ -2213,7 +2213,27 @@ async function openNcmCatalogModal(company) {
   });
 }
 
-async function openConnectorsModal(company, revealedToken = null) {
+async function copyTextToClipboard(text, label = 'Conteúdo') {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast(`${label} copiado para a área de transferência!`, 'success');
+  } catch {
+    toast('Não foi possível copiar automaticamente. Selecione e copie manualmente.', 'error');
+  }
+}
+
+async function openConnectorsModal(company, revealedToken = null, revealedErpType = 'ecocentauro_firebird') {
   const data = await api(`/api/companies/${company.id}/connectors`);
   const connectors = data.connectors || [];
   const logs = data.logs || [];
@@ -2232,6 +2252,17 @@ async function openConnectorsModal(company, revealedToken = null) {
     custom_sql: 'SQL Customizado',
   };
 
+  const driverCmd =
+    revealedErpType === 'ecocentauro_firebird'
+      ? 'npm install node-firebird --no-audit --no-fund; '
+      : revealedErpType === 'eptus_mysql'
+        ? 'npm install mysql2 --no-audit --no-fund; '
+        : '';
+
+  const psInstallCmd = revealedToken
+    ? `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $zip="$env:TEMP\\fiscototal.zip"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/archive/refs/heads/main.zip" -OutFile $zip; Expand-Archive -Path $zip -DestinationPath "$env:TEMP\\ft_ext" -Force; Copy-Item -Path "$env:TEMP\\ft_ext\\fiscototal-main\\agent\\*" -Destination $dir -Recurse -Force; Set-Location $dir; $cfg=@{serverUrl="${window.location.origin}";connectorToken="${revealedToken}";erpType="${revealedErpType}";syncIntervalMs=15000;sqlitePath="./data/fiscototal-agent.db";xmlFolder=@{enabled=$true;path="C:\\XML\\Autorizados"}} | ConvertTo-Json -Depth 4 | Set-Content -Path "$dir\\config.json" -Encoding UTF8; ${driverCmd}Write-Host "FiscoTotal Agent instalado em $dir! Iniciando..." -ForegroundColor Green; node "$dir\\src\\index.js"`
+    : '';
+
   openModal(
     `Conectores / Agentes Locais — ${company.razao_social}`,
     `
@@ -2242,10 +2273,18 @@ async function openConnectorsModal(company, revealedToken = null) {
 
       ${
         revealedToken
-          ? `<div class="alert alert-success">
-              <strong>Token do Agente Gerado (copie agora, não será exibido novamente):</strong>
-              <div class="mono" style="margin-top:6px;padding:8px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;word-break:break-all">${esc(revealedToken)}</div>
-              <div class="muted-sm" style="margin-top:4px">Configure no <code>config.json</code> do agente com <code>"serverUrl": "${esc(window.location.origin)}"</code> e <code>"syncIntervalMs": 15000</code>.</div>
+          ? `<div class="alert alert-success stack-sm">
+              <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+                <strong>Token do Agente Gerado (copie agora, não será exibido novamente):</strong>
+                <button type="button" id="btn-copy-token" class="btn btn-primary btn-sm">Copiar Token</button>
+              </div>
+              <div class="mono" style="padding:8px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;word-break:break-all">${esc(revealedToken)}</div>
+
+              <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:6px">
+                <strong>Instalação Automática no Windows (PowerShell como Administrador):</strong>
+                <button type="button" id="btn-copy-ps" class="btn btn-success btn-sm">Copiar Código PowerShell</button>
+              </div>
+              <pre class="mono" style="margin:0;padding:8px;background:#0f172a;color:#e2e8f0;border-radius:6px;font-size:11px;white-space:pre-wrap;word-break:break-all;max-height:110px;overflow:auto">${esc(psInstallCmd)}</pre>
             </div>`
           : ''
       }
@@ -2353,6 +2392,15 @@ async function openConnectorsModal(company, revealedToken = null) {
     true
   );
 
+  if (revealedToken) {
+    document.getElementById('btn-copy-token').addEventListener('click', () => {
+      copyTextToClipboard(revealedToken, 'Token do Conector');
+    });
+    document.getElementById('btn-copy-ps').addEventListener('click', () => {
+      copyTextToClipboard(psInstallCmd, 'Código PowerShell');
+    });
+  }
+
   document.getElementById('conn-create-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -2364,8 +2412,8 @@ async function openConnectorsModal(company, revealedToken = null) {
           notes: document.getElementById('conn-notes').value,
         }),
       });
-      toast('Agente criado! Copie o token exibido acima.', 'success');
-      await openConnectorsModal(company, res.plain_token);
+      toast('Agente criado! Copie o token ou o comando PowerShell acima.', 'success');
+      await openConnectorsModal(company, res.plain_token, res.connector.erp_type);
       await renderCompaniesView();
     } catch (err) {
       toast(err.message, 'error');
@@ -2395,7 +2443,7 @@ async function openConnectorsModal(company, revealedToken = null) {
           body: '{}',
         });
         toast('Novo token gerado!', 'success');
-        await openConnectorsModal(company, res.plain_token);
+        await openConnectorsModal(company, res.plain_token, res.connector.erp_type);
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -2853,7 +2901,27 @@ async function openNcmCatalogModal(company) {
   });
 }
 
-async function openConnectorsModal(company, revealedToken = null) {
+async function copyTextToClipboard(text, label = 'Conteúdo') {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    toast(`${label} copiado para a área de transferência!`, 'success');
+  } catch {
+    toast('Não foi possível copiar automaticamente. Selecione e copie manualmente.', 'error');
+  }
+}
+
+async function openConnectorsModal(company, revealedToken = null, revealedErpType = 'ecocentauro_firebird') {
   const data = await api(`/api/companies/${company.id}/connectors`);
   const connectors = data.connectors || [];
   const logs = data.logs || [];
@@ -2872,6 +2940,17 @@ async function openConnectorsModal(company, revealedToken = null) {
     custom_sql: 'SQL Customizado',
   };
 
+  const driverCmd =
+    revealedErpType === 'ecocentauro_firebird'
+      ? 'npm install node-firebird --no-audit --no-fund; '
+      : revealedErpType === 'eptus_mysql'
+        ? 'npm install mysql2 --no-audit --no-fund; '
+        : '';
+
+  const psInstallCmd = revealedToken
+    ? `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $zip="$env:TEMP\\fiscototal.zip"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/archive/refs/heads/main.zip" -OutFile $zip; Expand-Archive -Path $zip -DestinationPath "$env:TEMP\\ft_ext" -Force; Copy-Item -Path "$env:TEMP\\ft_ext\\fiscototal-main\\agent\\*" -Destination $dir -Recurse -Force; Set-Location $dir; $cfg=@{serverUrl="${window.location.origin}";connectorToken="${revealedToken}";erpType="${revealedErpType}";syncIntervalMs=15000;sqlitePath="./data/fiscototal-agent.db";xmlFolder=@{enabled=$true;path="C:\\XML\\Autorizados"}} | ConvertTo-Json -Depth 4 | Set-Content -Path "$dir\\config.json" -Encoding UTF8; ${driverCmd}Write-Host "FiscoTotal Agent instalado em $dir! Iniciando..." -ForegroundColor Green; node "$dir\\src\\index.js"`
+    : '';
+
   openModal(
     `Conectores / Agentes Locais — ${company.razao_social}`,
     `
@@ -2882,10 +2961,18 @@ async function openConnectorsModal(company, revealedToken = null) {
 
       ${
         revealedToken
-          ? `<div class="alert alert-success">
-              <strong>Token do Agente Gerado (copie agora, não será exibido novamente):</strong>
-              <div class="mono" style="margin-top:6px;padding:8px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;word-break:break-all">${esc(revealedToken)}</div>
-              <div class="muted-sm" style="margin-top:4px">Configure no <code>config.json</code> do agente com <code>"serverUrl": "${esc(window.location.origin)}"</code> e <code>"syncIntervalMs": 15000</code>.</div>
+          ? `<div class="alert alert-success stack-sm">
+              <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+                <strong>Token do Agente Gerado (copie agora, não será exibido novamente):</strong>
+                <button type="button" id="btn-copy-token" class="btn btn-primary btn-sm">Copiar Token</button>
+              </div>
+              <div class="mono" style="padding:8px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;word-break:break-all">${esc(revealedToken)}</div>
+
+              <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:6px">
+                <strong>Instalação Automática no Windows (PowerShell como Administrador):</strong>
+                <button type="button" id="btn-copy-ps" class="btn btn-success btn-sm">Copiar Código PowerShell</button>
+              </div>
+              <pre class="mono" style="margin:0;padding:8px;background:#0f172a;color:#e2e8f0;border-radius:6px;font-size:11px;white-space:pre-wrap;word-break:break-all;max-height:110px;overflow:auto">${esc(psInstallCmd)}</pre>
             </div>`
           : ''
       }
@@ -2993,6 +3080,15 @@ async function openConnectorsModal(company, revealedToken = null) {
     true
   );
 
+  if (revealedToken) {
+    document.getElementById('btn-copy-token').addEventListener('click', () => {
+      copyTextToClipboard(revealedToken, 'Token do Conector');
+    });
+    document.getElementById('btn-copy-ps').addEventListener('click', () => {
+      copyTextToClipboard(psInstallCmd, 'Código PowerShell');
+    });
+  }
+
   document.getElementById('conn-create-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -3004,8 +3100,8 @@ async function openConnectorsModal(company, revealedToken = null) {
           notes: document.getElementById('conn-notes').value,
         }),
       });
-      toast('Agente criado! Copie o token exibido acima.', 'success');
-      await openConnectorsModal(company, res.plain_token);
+      toast('Agente criado! Copie o token ou o comando PowerShell acima.', 'success');
+      await openConnectorsModal(company, res.plain_token, res.connector.erp_type);
       await renderCompaniesView();
     } catch (err) {
       toast(err.message, 'error');
@@ -3035,7 +3131,7 @@ async function openConnectorsModal(company, revealedToken = null) {
           body: '{}',
         });
         toast('Novo token gerado!', 'success');
-        await openConnectorsModal(company, res.plain_token);
+        await openConnectorsModal(company, res.plain_token, res.connector.erp_type);
       } catch (err) {
         toast(err.message, 'error');
       }
