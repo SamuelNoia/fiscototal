@@ -346,3 +346,82 @@ test('Rule engine audits ST purchase/sale, cClassTrib, and IBS/CBS against compa
   assert.equal(cleanBuy.hasDivergence, false);
   assert.equal(cleanBuy.divergences.length, 0);
 });
+
+test('Legal knowledge extractor parses PDF streams and extracts NCM, CST, cClassTrib, ST, and STF/CONFAZ refs', () => {
+  const zlib = require('zlib');
+  const {
+    extractTextFromPdfBuffer,
+    extractFiscalInsightsFromText,
+  } = require('../src/services/legalKnowledgeService');
+
+  const pdfTextStream = 'BT (STF Tema 1093 - NCM 2202.10.00 CEST 03.007.00 CST 060 Substituicao Tributaria cClassTrib 000001 IBS 10% CBS 5%) Tj ET';
+  const compressed = zlib.deflateSync(Buffer.from(pdfTextStream, 'latin1'));
+  const fakePdf = Buffer.concat([
+    Buffer.from('%PDF-1.4\n1 0 obj\n<< /Length ' + compressed.length + ' /Filter /FlateDecode >>\nstream\n', 'latin1'),
+    compressed,
+    Buffer.from('\nendstream\nendobj\n%%EOF', 'latin1'),
+  ]);
+
+  const extracted = extractTextFromPdfBuffer(fakePdf);
+  assert.equal(extracted.includes('2202.10.00'), true);
+  assert.equal(extracted.includes('STF Tema 1093'), true);
+
+  const insights = extractFiscalInsightsFromText(extracted, { organ: 'STF', title: 'Tema 1093' });
+  assert.equal(insights.references.some((r) => r.includes('STF')), true);
+  assert.equal(insights.rules.length, 1);
+  assert.equal(insights.rules[0].ncm, '22021000');
+  assert.equal(insights.rules[0].cest, '0300700');
+  assert.equal(insights.rules[0].cst_csosn, '060');
+  assert.equal(insights.rules[0].c_class_trib, '000001');
+  assert.equal(insights.rules[0].st_purchase_expected, true);
+  assert.equal(insights.rules[0].ibs_rate, 10);
+  assert.equal(insights.rules[0].cbs_rate, 5);
+});
+
+test('Connector service token hashing and status calculation', () => {
+  const {
+    generateConnectorToken,
+    hashConnectorToken,
+    computeConnectorStatus,
+  } = require('../src/services/connectorService');
+
+  const tok = generateConnectorToken();
+  assert.equal(tok.startsWith('ftc_'), true);
+  assert.equal(hashConnectorToken(tok).length, 64);
+  assert.equal(computeConnectorStatus({ active: false }), 'inativo');
+  assert.equal(computeConnectorStatus({ active: true, last_heartbeat_at: null }), 'aguardando');
+  assert.equal(computeConnectorStatus({ active: true, last_heartbeat_at: new Date().toISOString() }), 'online');
+  assert.equal(
+    computeConnectorStatus({ active: true, last_heartbeat_at: new Date(Date.now() - 120000).toISOString() }),
+    'offline'
+  );
+});
+
+test('Local agent offline queue persists, deduplicates, retries failures, and clears sent items', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { LocalQueueStore } = require('../agent/src/localStore');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fiscototal-agent-test-'));
+  const dbPath = path.join(tmpDir, 'queue.db');
+  const store = new LocalQueueStore(dbPath);
+
+  assert.equal(store.enqueue('products', 'dedup_1', { products: [{ erp_code: '1', description: 'Prod A' }] }), true);
+  assert.equal(store.enqueue('products', 'dedup_1', { products: [{ erp_code: '1', description: 'Prod A' }] }), false);
+  assert.equal(store.getPendingCount(), 1);
+
+  const batch = store.getPendingBatch(10);
+  assert.equal(batch.length, 1);
+  assert.equal(batch[0].payload.products[0].erp_code, '1');
+
+  store.markFailed([batch[0].id], 'ECONNREFUSED');
+  const retried = store.getPendingBatch(10);
+  assert.equal(retried[0].attempts, 1);
+  assert.equal(retried[0].last_error, 'ECONNREFUSED');
+
+  store.markSent([batch[0].id]);
+  assert.equal(store.getPendingCount(), 0);
+  if (store.db) store.db.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

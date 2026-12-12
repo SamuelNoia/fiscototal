@@ -287,3 +287,111 @@ ALTER TABLE business_rules ADD CONSTRAINT business_rules_rule_type_check CHECK (
 CREATE INDEX IF NOT EXISTS idx_invoices_company_op ON invoices(company_id, operation_type);
 CREATE INDEX IF NOT EXISTS idx_items_classtrib ON invoice_items(company_id, c_class_trib);
 CREATE INDEX IF NOT EXISTS idx_ncm_catalog_company ON company_ncm_catalog(company_id, ncm);
+
+CREATE TABLE IF NOT EXISTS fiscal_knowledge_sources (
+  id SERIAL PRIMARY KEY,
+  title VARCHAR(255) NOT NULL,
+  source_type VARCHAR(20) NOT NULL CHECK (source_type IN ('pdf', 'url', 'text', 'csv')),
+  category VARCHAR(40) NOT NULL DEFAULT 'legislacao',
+  organ VARCHAR(80),
+  source_url TEXT,
+  file_name VARCHAR(255),
+  extracted_text TEXT,
+  summary TEXT,
+  extracted_count INTEGER NOT NULL DEFAULT 0,
+  auto_apply BOOLEAN NOT NULL DEFAULT FALSE,
+  last_synced_at TIMESTAMPTZ,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS fiscal_knowledge_rules (
+  id SERIAL PRIMARY KEY,
+  source_id INTEGER NOT NULL REFERENCES fiscal_knowledge_sources(id) ON DELETE CASCADE,
+  ncm VARCHAR(10),
+  cest VARCHAR(10),
+  cst_csosn VARCHAR(10),
+  c_class_trib VARCHAR(20),
+  st_purchase_expected BOOLEAN NOT NULL DEFAULT FALSE,
+  st_sale_expected BOOLEAN NOT NULL DEFAULT FALSE,
+  ibs_rate NUMERIC(7, 4) NOT NULL DEFAULT 0,
+  cbs_rate NUMERIC(7, 4) NOT NULL DEFAULT 0,
+  legal_reference VARCHAR(255),
+  excerpt TEXT,
+  status VARCHAR(20) NOT NULL DEFAULT 'pendente' CHECK (status IN ('pendente', 'aplicada', 'ignorada')),
+  applied_companies JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_fk_rules_source ON fiscal_knowledge_rules(source_id);
+CREATE INDEX IF NOT EXISTS idx_fk_rules_ncm ON fiscal_knowledge_rules(ncm);
+
+CREATE TABLE IF NOT EXISTS company_connectors (
+  id SERIAL PRIMARY KEY,
+  company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  name VARCHAR(120) NOT NULL,
+  erp_type VARCHAR(40) NOT NULL DEFAULT 'ecocentauro_firebird' CHECK (
+    erp_type IN ('ecocentauro_firebird', 'eptus_mysql', 'xml_folder', 'custom_sql')
+  ),
+  token_hash VARCHAR(128) NOT NULL UNIQUE,
+  token_prefix VARCHAR(20) NOT NULL,
+  active BOOLEAN NOT NULL DEFAULT TRUE,
+  last_heartbeat_at TIMESTAMPTZ,
+  last_sync_at TIMESTAMPTZ,
+  agent_version VARCHAR(30),
+  hostname VARCHAR(120),
+  local_ip VARCHAR(60),
+  queue_pending INTEGER NOT NULL DEFAULT 0,
+  notes TEXT,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS connector_logs (
+  id SERIAL PRIMARY KEY,
+  connector_id INTEGER NOT NULL REFERENCES company_connectors(id) ON DELETE CASCADE,
+  company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  level VARCHAR(20) NOT NULL DEFAULT 'info' CHECK (level IN ('info', 'warning', 'error')),
+  event_type VARCHAR(50) NOT NULL,
+  message TEXT NOT NULL,
+  details JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS connector_commands (
+  id SERIAL PRIMARY KEY,
+  company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  connector_id INTEGER REFERENCES company_connectors(id) ON DELETE CASCADE,
+  command_type VARCHAR(50) NOT NULL,
+  payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+  status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sent', 'done', 'error')),
+  result JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  executed_at TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS company_erp_products (
+  id SERIAL PRIMARY KEY,
+  company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  erp_code VARCHAR(80) NOT NULL,
+  ean_gtin VARCHAR(30),
+  description VARCHAR(255) NOT NULL,
+  ncm VARCHAR(10),
+  cest VARCHAR(10),
+  cst_csosn VARCHAR(10),
+  cfop_default VARCHAR(6),
+  c_class_trib VARCHAR(20),
+  unit VARCHAR(12),
+  sale_price NUMERIC(14, 4) NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (company_id, erp_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_conn_company ON company_connectors(company_id);
+CREATE INDEX IF NOT EXISTS idx_conn_logs_company ON connector_logs(company_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conn_logs_conn ON connector_logs(connector_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conn_cmds_company ON connector_commands(company_id, status);
+CREATE INDEX IF NOT EXISTS idx_erp_products_company ON company_erp_products(company_id, ncm);

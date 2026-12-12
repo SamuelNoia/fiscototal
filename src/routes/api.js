@@ -36,6 +36,29 @@ const {
   parseBackupBuffer,
   restoreBackupArchive,
 } = require('../services/backupService');
+const {
+  extractTextFromPdfBuffer,
+  fetchPublicSourceContent,
+  saveSourceAndRules,
+  listKnowledgeSources,
+  getKnowledgeSourceById,
+  applyKnowledgeRulesToCompany,
+  syncKnowledgeSource,
+  deleteKnowledgeSource,
+} = require('../services/legalKnowledgeService');
+const {
+  listCompanyConnectors,
+  createCompanyConnector,
+  updateCompanyConnector,
+  regenerateConnectorToken,
+  deleteCompanyConnector,
+  authenticateConnector,
+  recordHeartbeat,
+  ingestConnectorInvoices,
+  upsertErpProducts,
+  getPendingCommands,
+  ackCommand,
+} = require('../services/connectorService');
 
 async function getUserCompanyIds(user) {
   if (user.role === 'admin') {
@@ -159,6 +182,67 @@ async function handleApi(req, res) {
     if (pathname === '/api/health' && method === 'GET') {
       await query('SELECT 1');
       return sendJson(res, 200, { status: 'ok', service: 'fiscototal', version: appVersion, timestamp: new Date().toISOString() });
+    }
+
+    // ==================== LOCAL CONNECTOR AGENT API (Token Auth, Outbound HTTPS) ====================
+    if (pathname.startsWith('/api/connector/')) {
+      const connToken = req.headers['x-connector-token'];
+      const { connector, company } = await authenticateConnector(connToken);
+
+      if (pathname === '/api/connector/heartbeat' && method === 'POST') {
+        const body = await readJson(req);
+        const updated = await recordHeartbeat({
+          connector,
+          agent_version: body.agent_version,
+          hostname: body.hostname,
+          local_ip: body.local_ip,
+          queue_pending: body.queue_pending,
+          level: body.level,
+          message: body.message,
+          details: body.details,
+        });
+        return sendJson(res, 200, { ok: true, connector: updated, company: { id: company.id, cnpj: company.cnpj, razao_social: company.razao_social } });
+      }
+
+      if (pathname === '/api/connector/push-invoices' && method === 'POST') {
+        const body = await readJson(req, 25 * 1024 * 1024);
+        const resIngest = await ingestConnectorInvoices({
+          connector,
+          company,
+          xmls: Array.isArray(body.xmls) ? body.xmls : [],
+          invoices: Array.isArray(body.invoices) ? body.invoices : [],
+        });
+        return sendJson(res, 200, { ok: true, ...resIngest });
+      }
+
+      if (pathname === '/api/connector/push-products' && method === 'POST') {
+        const body = await readJson(req, 15 * 1024 * 1024);
+        const resProd = await upsertErpProducts({
+          connector,
+          company,
+          products: Array.isArray(body.products) ? body.products : [],
+        });
+        return sendJson(res, 200, { ok: true, ...resProd });
+      }
+
+      if (pathname === '/api/connector/commands' && method === 'GET') {
+        const commands = await getPendingCommands(connector);
+        return sendJson(res, 200, { ok: true, commands });
+      }
+
+      const cmdAckMatch = pathname.match(/^\/api\/connector\/commands\/(\d+)\/ack$/);
+      if (cmdAckMatch && method === 'POST') {
+        const body = await readJson(req);
+        await ackCommand({
+          connector,
+          commandId: Number(cmdAckMatch[1]),
+          status: body.status || 'done',
+          result: body.result || {},
+        });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      return sendJson(res, 404, { error: 'Rota de conector não encontrada.' });
     }
 
     // Auth: Login / Logout
@@ -475,6 +559,74 @@ async function handleApi(req, res) {
       await query('DELETE FROM company_ncm_catalog WHERE id = $1 AND company_id = $2', [entryId, companyId]);
       await writeSystemAudit(user, 'NCM_CATALOG_DELETED', 'company', companyId, { entry_id: entryId });
       return sendJson(res, 200, { ok: true });
+    }
+
+    // ==================== COMPANY LOCAL CONNECTORS (MULTI-AGENT & LOGS) ====================
+    const connListMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors$/);
+    if (connListMatch && method === 'GET') {
+      const companyId = Number(connListMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const data = await listCompanyConnectors(companyId);
+      return sendJson(res, 200, data);
+    }
+
+    if (connListMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(connListMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+      if (!body.name) {
+        return sendJson(res, 400, { error: 'Informe o nome identificador do agente local.' });
+      }
+      const created = await createCompanyConnector({
+        companyId,
+        name: body.name,
+        erp_type: body.erp_type || 'ecocentauro_firebird',
+        notes: body.notes || '',
+        actor: user,
+      });
+      await writeSystemAudit(user, 'CONNECTOR_CREATED', 'company', companyId, { name: body.name, erp_type: body.erp_type });
+      return sendJson(res, 201, created);
+    }
+
+    const connItemMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors\/(\d+)$/);
+    if (connItemMatch && method === 'PUT') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(connItemMatch[1]);
+      const connectorId = Number(connItemMatch[2]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+      const updated = await updateCompanyConnector({
+        companyId,
+        connectorId,
+        name: body.name,
+        erp_type: body.erp_type,
+        active: body.active,
+        notes: body.notes,
+      });
+      await writeSystemAudit(user, 'CONNECTOR_UPDATED', 'company', companyId, { connectorId });
+      return sendJson(res, 200, { connector: updated });
+    }
+
+    if (connItemMatch && method === 'DELETE') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(connItemMatch[1]);
+      const connectorId = Number(connItemMatch[2]);
+      await resolveScopedCompanyIds(user, companyId);
+      await deleteCompanyConnector({ companyId, connectorId });
+      await writeSystemAudit(user, 'CONNECTOR_DELETED', 'company', companyId, { connectorId });
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const connRegenMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors\/(\d+)\/regenerate-token$/);
+    if (connRegenMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(connRegenMatch[1]);
+      const connectorId = Number(connRegenMatch[2]);
+      await resolveScopedCompanyIds(user, companyId);
+      const result = await regenerateConnectorToken({ companyId, connectorId });
+      await writeSystemAudit(user, 'CONNECTOR_TOKEN_REGENERATED', 'company', companyId, { connectorId });
+      return sendJson(res, 200, result);
     }
 
     const certMatch = pathname.match(/^\/api\/companies\/(\d+)\/certificate$/);
@@ -1385,6 +1537,133 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       return sendJson(res, 200, report);
     }
 
+    // ==================== LEGAL KNOWLEDGE BASE (PDFs, URLs, STF/STJ, NCM/CST) ====================
+    if (pathname === '/api/knowledge' && method === 'GET') {
+      requireRole(user, ['admin', 'accountant']);
+      const sources = await listKnowledgeSources();
+      return sendJson(res, 200, { sources });
+    }
+
+    if (pathname === '/api/knowledge/upload' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req, 25 * 1024 * 1024);
+      const title = String(body.title || body.file_name || 'Documento Normativo').trim();
+      const fileName = body.file_name ? String(body.file_name).trim() : null;
+      let extractedText = String(body.raw_text || '').trim();
+      let sourceType = body.source_type || 'text';
+
+      if (body.file_base64) {
+        const b64 = String(body.file_base64).replace(/^data:[^;]+;base64,/, '');
+        const buf = Buffer.from(b64, 'base64');
+        const isPdf = (fileName && fileName.toLowerCase().endsWith('.pdf')) || buf.slice(0, 4).toString('latin1') === '%PDF';
+        if (isPdf) {
+          sourceType = 'pdf';
+          extractedText = extractTextFromPdfBuffer(buf);
+        } else {
+          sourceType = fileName && fileName.toLowerCase().endsWith('.csv') ? 'csv' : 'text';
+          extractedText = buf.toString('utf8');
+        }
+      }
+
+      if (!extractedText) {
+        return sendJson(res, 400, {
+          error: 'Não foi possível extrair texto do arquivo/conteúdo enviado (PDFs digitalizados como imagem exigem OCR prévio ou texto colado).',
+        });
+      }
+
+      const saved = await saveSourceAndRules({
+        title,
+        sourceType,
+        category: body.category || 'legislacao',
+        organ: body.organ || 'Outro',
+        fileName,
+        extractedText,
+        autoApplyCompanyId: body.auto_apply_company_id || null,
+        actor: user,
+      });
+
+      await writeSystemAudit(user, 'KNOWLEDGE_UPLOADED', 'knowledge', saved.source.id, {
+        title,
+        sourceType,
+        extracted_count: saved.rules.length,
+      });
+      return sendJson(res, 201, saved);
+    }
+
+    if (pathname === '/api/knowledge/from-url' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req);
+      const urlStr = String(body.url || '').trim();
+      if (!urlStr) {
+        return sendJson(res, 400, { error: 'Informe a URL pública da lei, tabela NCM/CST ou decisão judicial.' });
+      }
+      const fetched = await fetchPublicSourceContent(urlStr);
+      if (!fetched.text) {
+        return sendJson(res, 400, { error: 'A URL não retornou texto legível para extração.' });
+      }
+      const saved = await saveSourceAndRules({
+        title: String(body.title || urlStr).trim().slice(0, 240),
+        sourceType: fetched.sourceType || 'url',
+        category: body.category || 'legislacao',
+        organ: body.organ || 'Outro',
+        sourceUrl: urlStr,
+        extractedText: fetched.text,
+        autoApplyCompanyId: body.auto_apply_company_id || null,
+        actor: user,
+      });
+
+      await writeSystemAudit(user, 'KNOWLEDGE_URL_IMPORTED', 'knowledge', saved.source.id, {
+        url: urlStr,
+        extracted_count: saved.rules.length,
+      });
+      return sendJson(res, 201, saved);
+    }
+
+    const knowledgeDetailMatch = pathname.match(/^\/api\/knowledge\/(\d+)$/);
+    if (knowledgeDetailMatch && method === 'GET') {
+      requireRole(user, ['admin', 'accountant']);
+      const data = await getKnowledgeSourceById(Number(knowledgeDetailMatch[1]));
+      if (!data) return sendJson(res, 404, { error: 'Fonte normativa não encontrada.' });
+      return sendJson(res, 200, data);
+    }
+
+    if (knowledgeDetailMatch && method === 'DELETE') {
+      requireRole(user, ['admin', 'accountant']);
+      await deleteKnowledgeSource(Number(knowledgeDetailMatch[1]));
+      await writeSystemAudit(user, 'KNOWLEDGE_DELETED', 'knowledge', knowledgeDetailMatch[1], {});
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const knowledgeSyncMatch = pathname.match(/^\/api\/knowledge\/(\d+)\/sync$/);
+    if (knowledgeSyncMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const updated = await syncKnowledgeSource(Number(knowledgeSyncMatch[1]));
+      await writeSystemAudit(user, 'KNOWLEDGE_SYNCED', 'knowledge', knowledgeSyncMatch[1], {
+        extracted_count: updated.rules.length,
+      });
+      return sendJson(res, 200, updated);
+    }
+
+    const knowledgeApplyMatch = pathname.match(/^\/api\/knowledge\/(\d+)\/apply$/);
+    if (knowledgeApplyMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req);
+      if (!body.company_id) {
+        return sendJson(res, 400, { error: 'Selecione a empresa de destino (ou "all").' });
+      }
+      if (body.company_id !== 'all') {
+        await resolveScopedCompanyIds(user, Number(body.company_id));
+      }
+      const result = await applyKnowledgeRulesToCompany({
+        sourceId: Number(knowledgeApplyMatch[1]),
+        ruleIds: body.rule_ids || null,
+        companyId: body.company_id,
+        actor: user,
+      });
+      await writeSystemAudit(user, 'KNOWLEDGE_APPLIED', 'knowledge', knowledgeApplyMatch[1], result);
+      return sendJson(res, 200, result);
+    }
+
     // ==================== ADMIN AUDIT, BACKUP & MANUALS ====================
     if (pathname === '/api/admin/audit-logs' && method === 'GET') {
       requireRole(user, ['admin']);
@@ -1447,6 +1726,7 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
         { id: 'operacao', title: 'Manual de Operação e Utilização', file: 'MANUAL_OPERACAO_E_UTILIZACAO.md' },
         { id: 'usuario', title: 'Manual do Usuário (Empresa)', file: 'MANUAL_USUARIO.md' },
         { id: 'contador', title: 'Manual do Contador', file: 'MANUAL_CONTADOR.md' },
+        { id: 'conector', title: 'Manual do Conector Local (ERP)', file: 'MANUAL_CONECTOR_LOCAL.md' },
         { id: 'administrador', title: 'Manual do Administrador', file: 'MANUAL_ADMINISTRADOR.md' },
       ];
       const payload = files.map((m) => {
@@ -1496,11 +1776,20 @@ function sanitizeCompany(c) {
 async function getAccessibleCompaniesPayload(user) {
   let rows;
   if (user.role === 'admin') {
-    const r = await query('SELECT * FROM companies WHERE active = TRUE ORDER BY id ASC');
+    const r = await query(
+      `SELECT c.*,
+              (SELECT COUNT(*)::int FROM company_connectors cc WHERE cc.company_id = c.id) AS connectors_total,
+              (SELECT COUNT(*)::int FROM company_connectors cc WHERE cc.company_id = c.id AND cc.active = TRUE AND cc.last_heartbeat_at >= NOW() - INTERVAL '60 seconds') AS connectors_online
+       FROM companies c
+       WHERE c.active = TRUE
+       ORDER BY c.id ASC`
+    );
     rows = r.rows;
   } else {
     const r = await query(
-      `SELECT c.*, uca.access_level
+      `SELECT c.*, uca.access_level,
+              (SELECT COUNT(*)::int FROM company_connectors cc WHERE cc.company_id = c.id) AS connectors_total,
+              (SELECT COUNT(*)::int FROM company_connectors cc WHERE cc.company_id = c.id AND cc.active = TRUE AND cc.last_heartbeat_at >= NOW() - INTERVAL '60 seconds') AS connectors_online
        FROM companies c
        JOIN user_company_access uca ON uca.company_id = c.id
        WHERE uca.user_id = $1 AND c.active = TRUE
@@ -1509,7 +1798,12 @@ async function getAccessibleCompaniesPayload(user) {
     );
     rows = r.rows;
   }
-  return rows.map((c) => ({ ...sanitizeCompany(c), access_level: c.access_level || 'manage' }));
+  return rows.map((c) => ({
+    ...sanitizeCompany(c),
+    access_level: c.access_level || 'manage',
+    connectors_total: c.connectors_total || 0,
+    connectors_online: c.connectors_online || 0,
+  }));
 }
 
 module.exports = {

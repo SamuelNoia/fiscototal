@@ -1,0 +1,29 @@
+{
+  "serverUrl": "https://seu-fiscototal.com.br",
+  "connectorToken": "COLE_AQUI_O_TOKEN_DO_CONECTOR",
+  "erpType": "ecocentauro_firebird",
+  "syncIntervalMs": 15000,
+  "sqlitePath": "./data/fiscototal-agent.db",
+  "xmlFolder": {
+    "enabled": true,
+    "path": "C:\\EcoCentauro\\XML\\Autorizados"
+  },
+  "firebird": {
+    "host": "127.0.0.1",
+    "port": 3050,
+    "database": "C:\\EcoCentauro\\Dados\\ECOCENTAURO.FDB",
+    "user": "SYSDBA",
+    "password": "masterkey",
+    "productsQuery": "SELECT FIRST 200 CODIGO AS erp_code, CODBARRAS AS ean_gtin, DESCRICAO AS description, NCM AS ncm, CEST AS cest, CST AS cst_csosn, CFOP AS cfop_default, UNIDADE AS unit, PRECOVENDA AS sale_price FROM PRODUTOS",
+    "invoicesQuery": ""
+  },
+  "mysql": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "database": "eptus",
+    "user": "fiscototal_ro",
+    "password": "senha_leitura",
+    "productsQuery": "SELECT codigo AS erp_code, ean AS ean_gtin, descricao AS description, ncm, cest, cst AS cst_csosn, cfop AS cfop_default, unidade AS unit, preco_venda AS sale_price FROM produtos LIMIT 200",
+    "invoicesQuery": ""
+  }
+}

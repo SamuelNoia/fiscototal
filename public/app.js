@@ -185,6 +185,7 @@ function getNavItems() {
   }
   if (role === 'accountant' || role === 'admin') {
     items.push({ id: 'rules', label: 'Regras de Negócio' });
+    items.push({ id: 'knowledge', label: 'Base Legal & Normas' });
     items.push({ id: 'companies', label: 'Empresas & SEFAZ' });
     items.push({ id: 'users', label: 'Usuários & CNPJs' });
   }
@@ -247,6 +248,7 @@ async function navigate(tab) {
     else if (tab === 'kanban') await renderKanban();
     else if (tab === 'import_xml') await renderImportXmlView();
     else if (tab === 'rules') await renderRulesView();
+    else if (tab === 'knowledge') await renderKnowledgeView();
     else if (tab === 'companies') await renderCompaniesView();
     else if (tab === 'users') await renderUsersView();
     else if (tab === 'reports') await renderReportsView();
@@ -1687,6 +1689,7 @@ async function renderCompaniesView() {
               <th>CNPJ / Razão Social</th>
               <th>UF / Ambiente</th>
               <th>Certificado A1</th>
+              <th>Agentes Locais (ERP)</th>
               <th>Último NSU / Sync</th>
               <th>Operações de Captura</th>
             </tr>
@@ -1711,6 +1714,18 @@ async function renderCompaniesView() {
                     }
                     <div style="margin-top:4px">
                       <button class="btn btn-outline btn-sm" data-upload-cert="${c.id}" data-cname="${esc(c.razao_social)}">Configurar A1 (.pfx)</button>
+                    </div>
+                  </td>
+                  <td>
+                    ${
+                      (c.connectors_total || 0) === 0
+                        ? '<span class="badge badge-neutral">Sem Agente</span>'
+                        : c.connectors_online > 0
+                          ? `<span class="badge badge-pronta_entrada">${c.connectors_online}/${c.connectors_total} Online</span>`
+                          : `<span class="badge badge-divergencia">0/${c.connectors_total} Offline</span>`
+                    }
+                    <div style="margin-top:4px">
+                      <button class="btn btn-outline btn-sm" data-connectors="${c.id}">Conectores / Logs</button>
                     </div>
                   </td>
                   <td>
@@ -2001,6 +2016,13 @@ async function renderCompaniesView() {
     });
   });
 
+  main.querySelectorAll('[data-connectors]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const c = companies.find((x) => x.id === Number(b.dataset.connectors));
+      if (c) openConnectorsModal(c);
+    });
+  });
+
   main.querySelectorAll('[data-upload-cert]').forEach((b) => {
     b.addEventListener('click', () => {
       const cid = b.dataset.uploadCert;
@@ -2184,6 +2206,209 @@ async function openNcmCatalogModal(company) {
         await api(`/api/companies/${company.id}/ncm-catalog/${btn.dataset.delNcm}`, { method: 'DELETE' });
         toast('Item removido da matriz.', 'info');
         await openNcmCatalogModal(company);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+}
+
+async function openConnectorsModal(company, revealedToken = null) {
+  const data = await api(`/api/companies/${company.id}/connectors`);
+  const connectors = data.connectors || [];
+  const logs = data.logs || [];
+
+  const statusBadge = (s) => {
+    if (s === 'online') return '<span class="badge badge-pronta_entrada">Online</span>';
+    if (s === 'offline') return '<span class="badge badge-divergencia">Offline</span>';
+    if (s === 'aguardando') return '<span class="badge badge-em_analise">Aguardando 1ª Conexão</span>';
+    return '<span class="badge badge-neutral">Inativo</span>';
+  };
+
+  const erpLabels = {
+    ecocentauro_firebird: 'EcoCentauro (Firebird)',
+    eptus_mysql: 'Eptus (MySQL)',
+    xml_folder: 'Pasta XML Local',
+    custom_sql: 'SQL Customizado',
+  };
+
+  openModal(
+    `Conectores / Agentes Locais — ${company.razao_social}`,
+    `
+    <div class="stack-md">
+      <div class="alert alert-info">
+        Cadastre um ou mais agentes locais (redundância) para conectar o ERP da empresa via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Produtos do ERP sincronizados: <strong>${data.erp_products_count || 0}</strong>.
+      </div>
+
+      ${
+        revealedToken
+          ? `<div class="alert alert-success">
+              <strong>Token do Agente Gerado (copie agora, não será exibido novamente):</strong>
+              <div class="mono" style="margin-top:6px;padding:8px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;word-break:break-all">${esc(revealedToken)}</div>
+              <div class="muted-sm" style="margin-top:4px">Configure no <code>config.json</code> do agente com <code>"serverUrl": "${esc(window.location.origin)}"</code> e <code>"syncIntervalMs": 15000</code>.</div>
+            </div>`
+          : ''
+      }
+
+      <form id="conn-create-form" class="stack-sm" style="border:1px solid var(--border);padding:12px;border-radius:8px">
+        <div class="grid-3" style="gap:10px">
+          <div class="field">
+            <label>Nome do Agente</label>
+            <input id="conn-name" required placeholder="Ex.: Servidor Principal / Caixa Backup" />
+          </div>
+          <div class="field">
+            <label>Sistema / Banco ERP</label>
+            <select id="conn-erp">
+              <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+              <option value="eptus_mysql">Eptus (MySQL)</option>
+              <option value="xml_folder">Pasta XML Local</option>
+              <option value="custom_sql">SQL Customizado</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Observações</label>
+            <input id="conn-notes" placeholder="Ex.: Caminho .fdb ou IP interno" />
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Adicionar Agente / Gerar Token</button>
+      </form>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Agente / ERP</th>
+              <th>Status</th>
+              <th>Host / Fila SQLite</th>
+              <th>Último Heartbeat / Sync</th>
+              <th>Ações</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              connectors.length === 0
+                ? '<tr><td colspan="5" class="muted-sm">Nenhum agente cadastrado para esta empresa.</td></tr>'
+                : connectors
+                    .map(
+                      (c) => `
+                  <tr>
+                    <td>
+                      <strong>${esc(c.name)}</strong>
+                      <div class="muted-sm">${esc(erpLabels[c.erp_type] || c.erp_type)} | <span class="mono">${esc(c.token_prefix)}</span></div>
+                    </td>
+                    <td>${statusBadge(c.status)}</td>
+                    <td>
+                      <div class="mono muted-sm">${esc(c.hostname || '-')} ${c.local_ip ? `(${esc(c.local_ip)})` : ''}</div>
+                      <div class="muted-sm">Fila offline: <strong>${c.queue_pending || 0}</strong></div>
+                    </td>
+                    <td>
+                      <div class="muted-sm">HB: ${c.last_heartbeat_at ? fmtDate(c.last_heartbeat_at) : '-'}</div>
+                      <div class="muted-sm">Sync: ${c.last_sync_at ? fmtDate(c.last_sync_at) : '-'}</div>
+                    </td>
+                    <td>
+                      <div class="row-gap">
+                        <button class="btn btn-outline btn-sm" data-conn-toggle="${c.id}" data-active="${c.active}">${c.active ? 'Desativar' : 'Ativar'}</button>
+                        <button class="btn btn-warning btn-sm" data-conn-regen="${c.id}">Novo Token</button>
+                        <button class="btn btn-danger btn-sm" data-conn-del="${c.id}">Excluir</button>
+                      </div>
+                    </td>
+                  </tr>
+                `
+                    )
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div>
+        <h4 style="margin-bottom:8px">Logs Recentes dos Conectores (${logs.length})</h4>
+        <div class="table-wrap" style="max-height:220px;overflow:auto">
+          <table>
+            <thead><tr><th>Data/Hora</th><th>Agente</th><th>Nível</th><th>Evento</th><th>Mensagem</th></tr></thead>
+            <tbody>
+              ${
+                logs.length === 0
+                  ? '<tr><td colspan="5" class="muted-sm">Nenhum log registrado ainda.</td></tr>'
+                  : logs
+                      .map(
+                        (l) => `
+                    <tr>
+                      <td class="muted-sm">${fmtDate(l.created_at)}</td>
+                      <td>${esc(l.connector_name)}</td>
+                      <td><span class="badge ${l.level === 'error' ? 'badge-danger' : l.level === 'warning' ? 'badge-divergencia' : 'badge-neutral'}">${esc(l.level)}</span></td>
+                      <td class="mono muted-sm">${esc(l.event_type)}</td>
+                      <td>${esc(l.message)}</td>
+                    </tr>
+                  `
+                      )
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `,
+    true
+  );
+
+  document.getElementById('conn-create-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api(`/api/companies/${company.id}/connectors`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('conn-name').value,
+          erp_type: document.getElementById('conn-erp').value,
+          notes: document.getElementById('conn-notes').value,
+        }),
+      });
+      toast('Agente criado! Copie o token exibido acima.', 'success');
+      await openConnectorsModal(company, res.plain_token);
+      await renderCompaniesView();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.querySelectorAll('[data-conn-toggle]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        await api(`/api/companies/${company.id}/connectors/${b.dataset.connToggle}`, {
+          method: 'PUT',
+          body: JSON.stringify({ active: b.dataset.active !== 'true' }),
+        });
+        await openConnectorsModal(company);
+        await renderCompaniesView();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-conn-regen]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/companies/${company.id}/connectors/${b.dataset.connRegen}/regenerate-token`, {
+          method: 'POST',
+          body: '{}',
+        });
+        toast('Novo token gerado!', 'success');
+        await openConnectorsModal(company, res.plain_token);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-conn-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        await api(`/api/companies/${company.id}/connectors/${b.dataset.connDel}`, { method: 'DELETE' });
+        toast('Agente removido.', 'info');
+        await openConnectorsModal(company);
+        await renderCompaniesView();
       } catch (err) {
         toast(err.message, 'error');
       }
@@ -2628,6 +2853,209 @@ async function openNcmCatalogModal(company) {
   });
 }
 
+async function openConnectorsModal(company, revealedToken = null) {
+  const data = await api(`/api/companies/${company.id}/connectors`);
+  const connectors = data.connectors || [];
+  const logs = data.logs || [];
+
+  const statusBadge = (s) => {
+    if (s === 'online') return '<span class="badge badge-pronta_entrada">Online</span>';
+    if (s === 'offline') return '<span class="badge badge-divergencia">Offline</span>';
+    if (s === 'aguardando') return '<span class="badge badge-em_analise">Aguardando 1ª Conexão</span>';
+    return '<span class="badge badge-neutral">Inativo</span>';
+  };
+
+  const erpLabels = {
+    ecocentauro_firebird: 'EcoCentauro (Firebird)',
+    eptus_mysql: 'Eptus (MySQL)',
+    xml_folder: 'Pasta XML Local',
+    custom_sql: 'SQL Customizado',
+  };
+
+  openModal(
+    `Conectores / Agentes Locais — ${company.razao_social}`,
+    `
+    <div class="stack-md">
+      <div class="alert alert-info">
+        Cadastre um ou mais agentes locais (redundância) para conectar o ERP da empresa via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Produtos do ERP sincronizados: <strong>${data.erp_products_count || 0}</strong>.
+      </div>
+
+      ${
+        revealedToken
+          ? `<div class="alert alert-success">
+              <strong>Token do Agente Gerado (copie agora, não será exibido novamente):</strong>
+              <div class="mono" style="margin-top:6px;padding:8px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;word-break:break-all">${esc(revealedToken)}</div>
+              <div class="muted-sm" style="margin-top:4px">Configure no <code>config.json</code> do agente com <code>"serverUrl": "${esc(window.location.origin)}"</code> e <code>"syncIntervalMs": 15000</code>.</div>
+            </div>`
+          : ''
+      }
+
+      <form id="conn-create-form" class="stack-sm" style="border:1px solid var(--border);padding:12px;border-radius:8px">
+        <div class="grid-3" style="gap:10px">
+          <div class="field">
+            <label>Nome do Agente</label>
+            <input id="conn-name" required placeholder="Ex.: Servidor Principal / Caixa Backup" />
+          </div>
+          <div class="field">
+            <label>Sistema / Banco ERP</label>
+            <select id="conn-erp">
+              <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+              <option value="eptus_mysql">Eptus (MySQL)</option>
+              <option value="xml_folder">Pasta XML Local</option>
+              <option value="custom_sql">SQL Customizado</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Observações</label>
+            <input id="conn-notes" placeholder="Ex.: Caminho .fdb ou IP interno" />
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Adicionar Agente / Gerar Token</button>
+      </form>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Agente / ERP</th>
+              <th>Status</th>
+              <th>Host / Fila SQLite</th>
+              <th>Último Heartbeat / Sync</th>
+              <th>Ações</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              connectors.length === 0
+                ? '<tr><td colspan="5" class="muted-sm">Nenhum agente cadastrado para esta empresa.</td></tr>'
+                : connectors
+                    .map(
+                      (c) => `
+                  <tr>
+                    <td>
+                      <strong>${esc(c.name)}</strong>
+                      <div class="muted-sm">${esc(erpLabels[c.erp_type] || c.erp_type)} | <span class="mono">${esc(c.token_prefix)}</span></div>
+                    </td>
+                    <td>${statusBadge(c.status)}</td>
+                    <td>
+                      <div class="mono muted-sm">${esc(c.hostname || '-')} ${c.local_ip ? `(${esc(c.local_ip)})` : ''}</div>
+                      <div class="muted-sm">Fila offline: <strong>${c.queue_pending || 0}</strong></div>
+                    </td>
+                    <td>
+                      <div class="muted-sm">HB: ${c.last_heartbeat_at ? fmtDate(c.last_heartbeat_at) : '-'}</div>
+                      <div class="muted-sm">Sync: ${c.last_sync_at ? fmtDate(c.last_sync_at) : '-'}</div>
+                    </td>
+                    <td>
+                      <div class="row-gap">
+                        <button class="btn btn-outline btn-sm" data-conn-toggle="${c.id}" data-active="${c.active}">${c.active ? 'Desativar' : 'Ativar'}</button>
+                        <button class="btn btn-warning btn-sm" data-conn-regen="${c.id}">Novo Token</button>
+                        <button class="btn btn-danger btn-sm" data-conn-del="${c.id}">Excluir</button>
+                      </div>
+                    </td>
+                  </tr>
+                `
+                    )
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div>
+        <h4 style="margin-bottom:8px">Logs Recentes dos Conectores (${logs.length})</h4>
+        <div class="table-wrap" style="max-height:220px;overflow:auto">
+          <table>
+            <thead><tr><th>Data/Hora</th><th>Agente</th><th>Nível</th><th>Evento</th><th>Mensagem</th></tr></thead>
+            <tbody>
+              ${
+                logs.length === 0
+                  ? '<tr><td colspan="5" class="muted-sm">Nenhum log registrado ainda.</td></tr>'
+                  : logs
+                      .map(
+                        (l) => `
+                    <tr>
+                      <td class="muted-sm">${fmtDate(l.created_at)}</td>
+                      <td>${esc(l.connector_name)}</td>
+                      <td><span class="badge ${l.level === 'error' ? 'badge-danger' : l.level === 'warning' ? 'badge-divergencia' : 'badge-neutral'}">${esc(l.level)}</span></td>
+                      <td class="mono muted-sm">${esc(l.event_type)}</td>
+                      <td>${esc(l.message)}</td>
+                    </tr>
+                  `
+                      )
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `,
+    true
+  );
+
+  document.getElementById('conn-create-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api(`/api/companies/${company.id}/connectors`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('conn-name').value,
+          erp_type: document.getElementById('conn-erp').value,
+          notes: document.getElementById('conn-notes').value,
+        }),
+      });
+      toast('Agente criado! Copie o token exibido acima.', 'success');
+      await openConnectorsModal(company, res.plain_token);
+      await renderCompaniesView();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.querySelectorAll('[data-conn-toggle]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        await api(`/api/companies/${company.id}/connectors/${b.dataset.connToggle}`, {
+          method: 'PUT',
+          body: JSON.stringify({ active: b.dataset.active !== 'true' }),
+        });
+        await openConnectorsModal(company);
+        await renderCompaniesView();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-conn-regen]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/companies/${company.id}/connectors/${b.dataset.connRegen}/regenerate-token`, {
+          method: 'POST',
+          body: '{}',
+        });
+        toast('Novo token gerado!', 'success');
+        await openConnectorsModal(company, res.plain_token);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-conn-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        await api(`/api/companies/${company.id}/connectors/${b.dataset.connDel}`, { method: 'DELETE' });
+        toast('Agente removido.', 'info');
+        await openConnectorsModal(company);
+        await renderCompaniesView();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+}
+
 // ==================== REPORTS & RANKINGS ====================
 async function renderReportsView() {
   setHeader(
@@ -2979,6 +3407,348 @@ function exportCurrentReportCsv(data) {
   a.href = URL.createObjectURL(blob);
   a.download = `fiscototal-relatorio-${tab}.csv`;
   a.click();
+}
+
+// ==================== KNOWLEDGE BASE VIEW (PDFs, URLs, STF/STJ, NCM/CST) ====================
+async function renderKnowledgeView() {
+  setHeader(
+    'Base Legal, Tabelas NCM/CST & Jurisprudência (STF/STJ)',
+    'Faça upload de PDFs, CSVs ou cole links públicos de leis, convênios e decisões judiciais para alimentar automaticamente a matriz fiscal'
+  );
+
+  const [{ sources }, { companies }] = await Promise.all([
+    api('/api/knowledge'),
+    api('/api/companies'),
+  ]);
+  state.companies = companies;
+
+  const main = document.getElementById('main-content');
+  main.innerHTML = `
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-header"><h3>Upload de Lei / Tabela NCM / Decisão (PDF, CSV ou Texto)</h3></div>
+        <form id="kb-upload-form" class="stack-md">
+          <div class="field">
+            <label>Título da Norma / Decisão</label>
+            <input id="kb-up-title" required placeholder="Ex.: Tema 1093 STF / Convênio ICMS 142/2018 / Tabela NCM-ST" />
+          </div>
+          <div class="grid-2" style="gap:10px">
+            <div class="field">
+              <label>Categoria</label>
+              <select id="kb-up-cat">
+                <option value="stf_stj">Decisão STF / STJ / CARF</option>
+                <option value="tabela_ncm_cst">Tabela NCM / CST / ClassTrib</option>
+                <option value="convenio_st">Convênio ICMS / Protocolo ST</option>
+                <option value="reforma_ibs_cbs">Reforma Tributária (IBS/CBS)</option>
+                <option value="legislacao" selected>Legislação / Decreto / Lei</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Órgão / Tribunal</label>
+              <select id="kb-up-organ">
+                <option value="STF">STF</option>
+                <option value="STJ">STJ</option>
+                <option value="CONFAZ">CONFAZ</option>
+                <option value="RFB">Receita Federal</option>
+                <option value="Planalto">Planalto / Congresso</option>
+                <option value="SEFAZ">SEFAZ Estadual</option>
+                <option value="Outro" selected>Outro</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>Arquivo (.pdf, .csv ou .txt)</label>
+            <input id="kb-up-file" type="file" accept=".pdf,.csv,.txt" />
+          </div>
+          <div class="field">
+            <label>Ou cole o texto / ementa / lista de NCMs aqui</label>
+            <textarea id="kb-up-text" rows="3" placeholder="Ex.: NCM 2202.10.00 CEST 03.007.00 CST 060 Substituição Tributária (Convênio ICMS 142/2018) cClassTrib 000001 IBS 10% CBS 5%"></textarea>
+          </div>
+          <div class="field">
+            <label>Aplicar automaticamente na Matriz da Empresa (opcional)</label>
+            <select id="kb-up-company">
+              <option value="">Não aplicar agora (revisar antes)</option>
+              <option value="all">Todas as Empresas Cadastradas</option>
+              ${companies.map((c) => `<option value="${c.id}">${esc(fmtCnpj(c.cnpj))} — ${esc(c.razao_social)}</option>`).join('')}
+            </select>
+          </div>
+          <button type="submit" class="btn btn-primary">Processar e Extrair Regras</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>Importar de Link Público (Site / Portal Oficial / API)</h3></div>
+        <form id="kb-url-form" class="stack-md">
+          <div class="alert alert-info">
+            Cole links públicos do <strong>Planalto</strong>, <strong>STF</strong>, <strong>STJ</strong>, <strong>CONFAZ</strong>, <strong>Portal NF-e</strong> ou APIs públicas (ex.: <code>https://brasilapi.com.br/api/ncm/v1</code>). O sistema baixa, lê o conteúdo e extrai os NCMs/CSTs/ST/ClassTrib.
+          </div>
+          <div class="field">
+            <label>URL Pública (HTTP/HTTPS)</label>
+            <input id="kb-url-link" type="url" required placeholder="https://..." />
+          </div>
+          <div class="field">
+            <label>Título de Identificação</label>
+            <input id="kb-url-title" required placeholder="Ex.: Tabela NCM Pública / Decisão STF RE..." />
+          </div>
+          <div class="grid-2" style="gap:10px">
+            <div class="field">
+              <label>Categoria</label>
+              <select id="kb-url-cat">
+                <option value="stf_stj">Decisão STF / STJ / CARF</option>
+                <option value="tabela_ncm_cst" selected>Tabela NCM / CST / ClassTrib</option>
+                <option value="convenio_st">Convênio ICMS / Protocolo ST</option>
+                <option value="reforma_ibs_cbs">Reforma Tributária (IBS/CBS)</option>
+                <option value="legislacao">Legislação / Decreto / Lei</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Órgão / Tribunal</label>
+              <select id="kb-url-organ">
+                <option value="STF">STF</option>
+                <option value="STJ">STJ</option>
+                <option value="CONFAZ">CONFAZ</option>
+                <option value="RFB">Receita Federal</option>
+                <option value="Planalto">Planalto</option>
+                <option value="SEFAZ">SEFAZ</option>
+                <option value="Outro" selected>Outro</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label>Aplicar automaticamente na Matriz da Empresa (opcional)</label>
+            <select id="kb-url-company">
+              <option value="">Não aplicar agora (revisar antes)</option>
+              <option value="all">Todas as Empresas Cadastradas</option>
+              ${companies.map((c) => `<option value="${c.id}">${esc(fmtCnpj(c.cnpj))} — ${esc(c.razao_social)}</option>`).join('')}
+            </select>
+          </div>
+          <button type="submit" class="btn btn-success">Buscar Link e Extrair Regras</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header"><h3>Fontes Normativas & Decisões Cadastradas (${sources.length})</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Título / Resumo</th>
+              <th>Origem / Órgão</th>
+              <th>Regras Extraídas</th>
+              <th>Última Sincronização</th>
+              <th>Ações</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              sources.length === 0
+                ? '<tr><td colspan="5" class="muted-sm">Nenhuma lei, tabela ou decisão importada ainda.</td></tr>'
+                : sources
+                    .map(
+                      (s) => `
+                  <tr>
+                    <td>
+                      <strong>${esc(s.title)}</strong>
+                      <div class="muted-sm">${esc(s.summary || '')}</div>
+                      ${s.source_url ? `<div class="mono muted-sm" style="word-break:break-all">${esc(s.source_url)}</div>` : ''}
+                    </td>
+                    <td>
+                      <span class="badge badge-neutral">${esc(s.source_type.toUpperCase())}</span>
+                      <span class="badge badge-em_analise">${esc(s.organ || '-')}</span>
+                    </td>
+                    <td>
+                      <strong>${s.extracted_count}</strong> regra(s)
+                      <div class="muted-sm">${s.applied_count || 0} aplicada(s)</div>
+                    </td>
+                    <td>${fmtDate(s.last_synced_at || s.created_at)}</td>
+                    <td>
+                      <div class="row-gap">
+                        <button class="btn btn-primary btn-sm" data-kb-view="${s.id}">Ver Regras & Aplicar</button>
+                        ${s.source_url ? `<button class="btn btn-outline btn-sm" data-kb-sync="${s.id}">Atualizar Link</button>` : ''}
+                        <button class="btn btn-danger btn-sm" data-kb-del="${s.id}">Excluir</button>
+                      </div>
+                    </td>
+                  </tr>
+                `
+                    )
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('kb-upload-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const file = document.getElementById('kb-up-file').files[0];
+    const rawText = document.getElementById('kb-up-text').value.trim();
+    if (!file && !rawText) {
+      toast('Envie um arquivo (.pdf, .csv, .txt) ou cole o texto da norma.', 'error');
+      return;
+    }
+
+    const sendPayload = async (fileBase64, fileName) => {
+      try {
+        const res = await api('/api/knowledge/upload', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: document.getElementById('kb-up-title').value,
+            category: document.getElementById('kb-up-cat').value,
+            organ: document.getElementById('kb-up-organ').value,
+            file_base64: fileBase64 || null,
+            file_name: fileName || null,
+            raw_text: rawText || null,
+            auto_apply_company_id: document.getElementById('kb-up-company').value || null,
+          }),
+        });
+        toast(`Processado! ${res.rules.length} regra(s) extraída(s).`, 'success');
+        await renderKnowledgeView();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    };
+
+    if (file) {
+      const reader = new FileReader();
+      reader.onload = () => sendPayload(reader.result, file.name);
+      reader.readAsDataURL(file);
+    } else {
+      await sendPayload(null, null);
+    }
+  });
+
+  document.getElementById('kb-url-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/knowledge/from-url', {
+        method: 'POST',
+        body: JSON.stringify({
+          url: document.getElementById('kb-url-link').value,
+          title: document.getElementById('kb-url-title').value,
+          category: document.getElementById('kb-url-cat').value,
+          organ: document.getElementById('kb-url-organ').value,
+          auto_apply_company_id: document.getElementById('kb-url-company').value || null,
+        }),
+      });
+      toast(`Link importado! ${res.rules.length} regra(s) extraída(s).`, 'success');
+      await renderKnowledgeView();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  main.querySelectorAll('[data-kb-view]').forEach((b) => {
+    b.addEventListener('click', () => openKnowledgeSourceModal(Number(b.dataset.kbView)));
+  });
+
+  main.querySelectorAll('[data-kb-sync]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        const res = await api(`/api/knowledge/${b.dataset.kbSync}/sync`, { method: 'POST', body: '{}' });
+        toast(`Link atualizado! ${res.rules.length} regra(s) encontrada(s).`, 'success');
+        await renderKnowledgeView();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+
+  main.querySelectorAll('[data-kb-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        await api(`/api/knowledge/${b.dataset.kbDel}`, { method: 'DELETE' });
+        toast('Fonte normativa removida.', 'info');
+        await renderKnowledgeView();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+  });
+}
+
+async function openKnowledgeSourceModal(sourceId) {
+  const { source, rules } = await api(`/api/knowledge/${sourceId}`);
+  const companies = state.companies || [];
+
+  openModal(
+    `Regras Extraídas — ${source.title}`,
+    `
+    <div class="stack-md">
+      <div class="alert alert-info">
+        <strong>${esc(source.organ || 'Norma')}</strong> — ${esc(source.summary || 'Sem resumo automático.')}
+      </div>
+
+      <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:10px;border:1px solid var(--border);padding:10px;border-radius:8px">
+        <div class="field" style="flex:1;min-width:220px">
+          <label>Aplicar Regras na Matriz NCM/ClassTrib/ST da Empresa:</label>
+          <select id="kb-apply-comp">
+            <option value="all">Todas as Empresas Cadastradas</option>
+            ${companies.map((c) => `<option value="${c.id}">${esc(fmtCnpj(c.cnpj))} — ${esc(c.razao_social)}</option>`).join('')}
+          </select>
+        </div>
+        <button id="kb-apply-all-btn" class="btn btn-success" style="align-self:flex-end">Alimentar Matriz Fiscal (${rules.length} regras)</button>
+      </div>
+
+      <div class="table-wrap" style="max-height:360px;overflow:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>NCM / CEST</th>
+              <th>CST</th>
+              <th>cClassTrib</th>
+              <th>ST</th>
+              <th>IBS / CBS %</th>
+              <th>Base Legal / Trecho</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              rules.length === 0
+                ? '<tr><td colspan="7" class="muted-sm">Nenhum NCM específico foi detectado automaticamente no texto.</td></tr>'
+                : rules
+                    .map(
+                      (r) => `
+                  <tr>
+                    <td><strong class="mono">${esc(r.ncm || '-')}</strong>${r.cest ? `<div class="mono muted-sm">CEST ${esc(r.cest)}</div>` : ''}</td>
+                    <td class="mono">${esc(r.cst_csosn || '-')}</td>
+                    <td class="mono">${esc(r.c_class_trib || '-')}</td>
+                    <td>${r.st_purchase_expected || r.st_sale_expected ? '<span class="badge badge-pronta_entrada">Com ST</span>' : '<span class="muted-sm">Não</span>'}</td>
+                    <td class="mono">${Number(r.ibs_rate || 0).toFixed(2)}% / ${Number(r.cbs_rate || 0).toFixed(2)}%</td>
+                    <td>
+                      <strong>${esc(r.legal_reference || '-')}</strong>
+                      <div class="muted-sm">${esc(r.excerpt || '')}</div>
+                    </td>
+                    <td><span class="badge ${r.status === 'aplicada' ? 'badge-pronta_entrada' : 'badge-neutral'}">${esc(r.status)}</span></td>
+                  </tr>
+                `
+                    )
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `,
+    true
+  );
+
+  document.getElementById('kb-apply-all-btn').addEventListener('click', async () => {
+    try {
+      const targetComp = document.getElementById('kb-apply-comp').value;
+      const res = await api(`/api/knowledge/${source.id}/apply`, {
+        method: 'POST',
+        body: JSON.stringify({ company_id: targetComp }),
+      });
+      toast(`Matriz fiscal alimentada! ${res.applied_count} registro(s) aplicado(s) em ${res.companies_updated} empresa(s).`, 'success');
+      await openKnowledgeSourceModal(source.id);
+      await renderKnowledgeView();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
 }
 
 // ==================== ADMIN AUDIT VIEW ====================
