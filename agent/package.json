@@ -11,7 +11,10 @@
     "node": ">=20.0.0"
   },
   "optionalDependencies": {
-    "mysql2": "^3.11.0",
-    "node-firebird": "^1.1.9"
+    "mysql2": "^3.26.6",
+    "node-firebird": "^1.1.10"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

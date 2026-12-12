@@ -1,0 +1,46 @@
+name: Build FiscoTotal Agent EXE (Windows)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'agent/**'
+      - '.github/workflows/agent-exe.yml'
+  workflow_dispatch:
+
+jobs:
+  build-agent-exe:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install agent dependencies
+        working-directory: agent
+        run: npm install --no-audit --no-fund
+
+      - name: Install esbuild
+        working-directory: agent
+        run: npm install --save-dev --no-audit --no-fund esbuild
+
+      - name: Build standalone EXE
+        working-directory: agent
+        run: node scripts/build-exe.js
+
+      - name: Publish to agent-latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: agent-latest
+          name: FiscoTotal Agent (Windows EXE)
+          body: Executável autônomo do Agente Conector FiscoTotal (não requer Node.js instalado, suporta multi-instância e fila offline SQLite).
+          files: agent/dist/fiscototal-agent.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

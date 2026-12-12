@@ -2252,15 +2252,8 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
     custom_sql: 'SQL Customizado',
   };
 
-  const driverCmd =
-    revealedErpType === 'ecocentauro_firebird'
-      ? 'npm install node-firebird --no-audit --no-fund; '
-      : revealedErpType === 'eptus_mysql'
-        ? 'npm install mysql2 --no-audit --no-fund; '
-        : '';
-
   const psInstallCmd = revealedToken
-    ? `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $zip="$env:TEMP\\fiscototal.zip"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/archive/refs/heads/main.zip" -OutFile $zip; Expand-Archive -Path $zip -DestinationPath "$env:TEMP\\ft_ext" -Force; Copy-Item -Path "$env:TEMP\\ft_ext\\fiscototal-main\\agent\\*" -Destination $dir -Recurse -Force; Set-Location $dir; $cfg=@{serverUrl="${window.location.origin}";connectorToken="${revealedToken}";erpType="${revealedErpType}";syncIntervalMs=15000;sqlitePath="./data/fiscototal-agent.db";xmlFolder=@{enabled=$true;path="C:\\XML\\Autorizados"}} | ConvertTo-Json -Depth 4 | Set-Content -Path "$dir\\config.json" -Encoding UTF8; ${driverCmd}Write-Host "FiscoTotal Agent instalado em $dir! Iniciando..." -ForegroundColor Green; node "$dir\\src\\index.js"`
+    ? `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; if (!(Test-Path $exe)) { Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe }; & $exe --setup --url "${window.location.origin}" --token "${revealedToken}" --erp "${revealedErpType}" --interval 15000`
     : '';
 
   openModal(
@@ -2940,15 +2933,8 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
     custom_sql: 'SQL Customizado',
   };
 
-  const driverCmd =
-    revealedErpType === 'ecocentauro_firebird'
-      ? 'npm install node-firebird --no-audit --no-fund; '
-      : revealedErpType === 'eptus_mysql'
-        ? 'npm install mysql2 --no-audit --no-fund; '
-        : '';
-
   const psInstallCmd = revealedToken
-    ? `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $zip="$env:TEMP\\fiscototal.zip"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/archive/refs/heads/main.zip" -OutFile $zip; Expand-Archive -Path $zip -DestinationPath "$env:TEMP\\ft_ext" -Force; Copy-Item -Path "$env:TEMP\\ft_ext\\fiscototal-main\\agent\\*" -Destination $dir -Recurse -Force; Set-Location $dir; $cfg=@{serverUrl="${window.location.origin}";connectorToken="${revealedToken}";erpType="${revealedErpType}";syncIntervalMs=15000;sqlitePath="./data/fiscototal-agent.db";xmlFolder=@{enabled=$true;path="C:\\XML\\Autorizados"}} | ConvertTo-Json -Depth 4 | Set-Content -Path "$dir\\config.json" -Encoding UTF8; ${driverCmd}Write-Host "FiscoTotal Agent instalado em $dir! Iniciando..." -ForegroundColor Green; node "$dir\\src\\index.js"`
+    ? `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; if (!(Test-Path $exe)) { Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe }; & $exe --setup --url "${window.location.origin}" --token "${revealedToken}" --erp "${revealedErpType}" --interval 15000`
     : '';
 
   openModal(
