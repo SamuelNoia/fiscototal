@@ -144,6 +144,68 @@ async function collectFromErp(config, store) {
   return totalQueued;
 }
 
+async function discoverDatabaseTables(config) {
+  if (config.erpType === 'ecocentauro_firebird') {
+    let Firebird;
+    try {
+      Firebird = require('node-firebird');
+    } catch {
+      throw new Error('Driver node-firebird não disponível.');
+    }
+    const fbCfg = config.firebird || {};
+    if (!fbCfg.database) throw new Error('Informe o caminho do arquivo .fdb.');
+    return new Promise((resolve, reject) => {
+      Firebird.attach(
+        {
+          host: fbCfg.host || '127.0.0.1',
+          port: Number(fbCfg.port || 3050),
+          database: fbCfg.database,
+          user: fbCfg.user || 'SYSDBA',
+          password: fbCfg.password || 'masterkey',
+        },
+        (err, db) => {
+          if (err) return reject(err);
+          db.query(
+            'SELECT TRIM(RDB$RELATION_NAME) AS TABLE_NAME FROM RDB$RELATIONS WHERE COALESCE(RDB$SYSTEM_FLAG, 0) = 0 AND RDB$VIEW_BLR IS NULL ORDER BY 1',
+            (qErr, rows) => {
+              db.detach();
+              if (qErr) return reject(qErr);
+              resolve((rows || []).map((r) => String(r.TABLE_NAME || r.table_name || '').trim()).filter(Boolean));
+            }
+          );
+        }
+      );
+    });
+  }
+
+  if (config.erpType === 'eptus_mysql') {
+    let mysql;
+    try {
+      mysql = require('mysql2/promise');
+    } catch {
+      throw new Error('Driver mysql2 não disponível.');
+    }
+    const myCfg = config.mysql || {};
+    if (!myCfg.database) throw new Error('Informe o nome do banco MySQL.');
+    const conn = await mysql.createConnection({
+      host: myCfg.host || '127.0.0.1',
+      port: Number(myCfg.port || 3306),
+      database: myCfg.database,
+      user: myCfg.user || 'root',
+      password: myCfg.password || '',
+    });
+    try {
+      const [rows] = await conn.query('SHOW TABLES');
+      return (rows || []).map((r) => Object.values(r)[0]).filter(Boolean);
+    } finally {
+      await conn.end();
+    }
+  }
+
+  return [];
+}
+
 module.exports = {
   collectFromErp,
+  discoverDatabaseTables,
 };

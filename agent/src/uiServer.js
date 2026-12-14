@@ -3,6 +3,7 @@
 const fs = require('fs');
 const http = require('http');
 const path = require('path');
+const { discoverDatabaseTables } = require('./adapters/erpAdapter');
 
 function buildUiHtml() {
   return `<!DOCTYPE html>
@@ -263,19 +264,56 @@ function buildUiHtml() {
     </div>
 
     <div id="panel-erp" class="panel hidden">
-      <div style="font-weight:700;margin-bottom:10px">Configuração Local (ERP / Pasta XML)</div>
+      <div style="font-weight:700;margin-bottom:10px">Configuração Local (ERP / Banco / Pasta XML)</div>
       <form id="erp-cfg-form">
         <div class="field">
-          <label>Pasta de XMLs (EcoCentauro / Eptus / NFe)</label>
+          <label>Sistema / Banco ERP</label>
+          <select id="cfg-erp-type">
+            <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+            <option value="eptus_mysql">Eptus (MySQL)</option>
+            <option value="xml_folder">Pasta XML Local</option>
+            <option value="custom_sql">SQL Customizado</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Pasta de XMLs Autorizados (EcoCentauro / Eptus / NFe)</label>
           <input id="cfg-xml-path" placeholder="C:\\EcoCentauro\\XML\\Autorizados" />
         </div>
-        <div class="field">
-          <label>Caminho do Banco (.fdb Firebird) ou Host (MySQL)</label>
-          <input id="cfg-db-target" placeholder="C:\\EcoCentauro\\Dados\\ECOCENTAURO.FDB" />
+        <div style="display:grid;grid-template-columns:2fr 1fr;gap:8px">
+          <div class="field">
+            <label>Host / IP do Banco</label>
+            <input id="cfg-db-host" placeholder="127.0.0.1" />
+          </div>
+          <div class="field">
+            <label>Porta</label>
+            <input id="cfg-db-port" type="number" placeholder="3050" />
+          </div>
         </div>
         <div class="field">
-          <label>Query de Produtos (opcional — SELECT ... AS erp_code, ncm...)</label>
+          <label>Caminho do .fdb (Firebird) ou Nome do Banco (MySQL)</label>
+          <input id="cfg-db-target" placeholder="C:\\EcoCentauro\\Dados\\ECOCENTAURO.FDB" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div class="field">
+            <label>Usuário do Banco</label>
+            <input id="cfg-db-user" placeholder="SYSDBA" />
+          </div>
+          <div class="field">
+            <label>Senha do Banco</label>
+            <input id="cfg-db-pass" type="password" placeholder="(manter atual se vazio)" />
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;margin-bottom:10px">
+          <button type="button" id="btn-discover-tables" class="pill-btn" style="flex:1">Testar &amp; Listar Tabelas do Banco</button>
+        </div>
+        <div id="tables-result" class="hidden" style="background:#131826;border:1px solid #334155;border-radius:8px;padding:8px;margin-bottom:10px;max-height:110px;overflow:auto;font-size:11px"></div>
+        <div class="field">
+          <label>Query de Produtos (SELECT ... AS erp_code, description, ncm, cst_csosn...)</label>
           <textarea id="cfg-prod-query" rows="2"></textarea>
+        </div>
+        <div class="field">
+          <label>Query de Notas Fiscais (opcional — SELECT ... AS access_key, raw_xml...)</label>
+          <textarea id="cfg-inv-query" rows="2"></textarea>
         </div>
         <button type="submit" class="btn-connect" style="padding:9px;font-size:13px">Salvar Configuração</button>
       </form>
@@ -436,23 +474,55 @@ function buildUiHtml() {
       if (!p.classList.contains('hidden') && lastState) {
         const cur = (lastState.instances || []).find((x) => x.id === activeId);
         if (cur) {
+          document.getElementById('cfg-erp-type').value = cur.erpType || 'ecocentauro_firebird';
           document.getElementById('cfg-xml-path').value = cur.xmlPath || '';
-          document.getElementById('cfg-db-target').value = cur.dbTarget || '';
+          document.getElementById('cfg-db-host').value = cur.dbHost || '127.0.0.1';
+          document.getElementById('cfg-db-port').value = cur.dbPort || (cur.erpType === 'eptus_mysql' ? 3306 : 3050);
+          document.getElementById('cfg-db-target').value = cur.dbDatabase || '';
+          document.getElementById('cfg-db-user').value = cur.dbUser || '';
+          document.getElementById('cfg-db-pass').value = '';
           document.getElementById('cfg-prod-query').value = cur.productsQuery || '';
+          document.getElementById('cfg-inv-query').value = cur.invoicesQuery || '';
         }
       }
+    });
+
+    function getErpPayload() {
+      return {
+        id: activeId,
+        erpType: document.getElementById('cfg-erp-type').value,
+        xmlPath: document.getElementById('cfg-xml-path').value,
+        dbHost: document.getElementById('cfg-db-host').value,
+        dbPort: Number(document.getElementById('cfg-db-port').value || 3050),
+        dbDatabase: document.getElementById('cfg-db-target').value,
+        dbUser: document.getElementById('cfg-db-user').value,
+        dbPassword: document.getElementById('cfg-db-pass').value,
+        productsQuery: document.getElementById('cfg-prod-query').value,
+        invoicesQuery: document.getElementById('cfg-inv-query').value,
+      };
+    }
+
+    document.getElementById('btn-discover-tables').addEventListener('click', async () => {
+      const box = document.getElementById('tables-result');
+      box.classList.remove('hidden');
+      box.textContent = 'Conectando ao banco e listando tabelas...';
+      await api('/api/config', { method: 'POST', body: JSON.stringify(getErpPayload()) });
+      const res = await api('/api/discover-tables', { method: 'POST', body: JSON.stringify({ id: activeId }) });
+      if (res.error) {
+        box.innerHTML = '<span style="color:#f87171">' + res.error + '</span>';
+        return;
+      }
+      const tables = res.tables || [];
+      box.innerHTML = tables.length === 0
+        ? 'Nenhuma tabela encontrada.'
+        : '<strong>Tabelas (' + tables.length + '):</strong> ' + tables.join(', ');
     });
 
     document.getElementById('erp-cfg-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       await api('/api/config', {
         method: 'POST',
-        body: JSON.stringify({
-          id: activeId,
-          xmlPath: document.getElementById('cfg-xml-path').value,
-          dbTarget: document.getElementById('cfg-db-target').value,
-          productsQuery: document.getElementById('cfg-prod-query').value,
-        }),
+        body: JSON.stringify(getErpPayload()),
       });
       document.getElementById('panel-erp').classList.add('hidden');
       await refresh();
@@ -489,14 +559,30 @@ function startAgentUiServer({ runners, onSyncNow, onConfigUpdated, onAddProfile,
         lastError: r.status.lastError,
         queuePending: r.store.getPendingCount(),
         xmlPath: r.config.xmlFolder ? r.config.xmlFolder.path : '',
-        dbTarget:
+        dbHost:
+          r.config.erpType === 'ecocentauro_firebird'
+            ? r.config.firebird?.host || '127.0.0.1'
+            : r.config.mysql?.host || '127.0.0.1',
+        dbPort:
+          r.config.erpType === 'ecocentauro_firebird'
+            ? r.config.firebird?.port || 3050
+            : r.config.mysql?.port || 3306,
+        dbDatabase:
           r.config.erpType === 'ecocentauro_firebird'
             ? r.config.firebird?.database || ''
-            : r.config.mysql?.host || '',
+            : r.config.mysql?.database || '',
+        dbUser:
+          r.config.erpType === 'ecocentauro_firebird'
+            ? r.config.firebird?.user || 'SYSDBA'
+            : r.config.mysql?.user || '',
         productsQuery:
           r.config.erpType === 'ecocentauro_firebird'
             ? r.config.firebird?.productsQuery || ''
             : r.config.mysql?.productsQuery || '',
+        invoicesQuery:
+          r.config.erpType === 'ecocentauro_firebird'
+            ? r.config.firebird?.invoicesQuery || ''
+            : r.config.mysql?.invoicesQuery || '',
         logs: r.store.getRecentLogs ? r.store.getRecentLogs(25) : [],
       }));
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -546,7 +632,19 @@ function startAgentUiServer({ runners, onSyncNow, onConfigUpdated, onAddProfile,
         return res.end(JSON.stringify({ ok: true }));
       }
 
+      if (urlPath === '/api/discover-tables' && req.method === 'POST') {
+        try {
+          const tables = await discoverDatabaseTables(target.config);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, tables }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: err.message }));
+        }
+      }
+
       if (urlPath === '/api/config' && req.method === 'POST') {
+        if (parsed.erpType) target.config.erpType = parsed.erpType;
         if (parsed.xmlPath !== undefined) {
           target.config.xmlFolder = target.config.xmlFolder || { enabled: true };
           target.config.xmlFolder.path = parsed.xmlPath;
@@ -554,12 +652,22 @@ function startAgentUiServer({ runners, onSyncNow, onConfigUpdated, onAddProfile,
         }
         if (target.config.erpType === 'ecocentauro_firebird') {
           target.config.firebird = target.config.firebird || {};
-          if (parsed.dbTarget !== undefined) target.config.firebird.database = parsed.dbTarget;
+          if (parsed.dbHost !== undefined) target.config.firebird.host = parsed.dbHost;
+          if (parsed.dbPort !== undefined) target.config.firebird.port = Number(parsed.dbPort);
+          if (parsed.dbDatabase !== undefined) target.config.firebird.database = parsed.dbDatabase;
+          if (parsed.dbUser !== undefined) target.config.firebird.user = parsed.dbUser;
+          if (parsed.dbPassword) target.config.firebird.password = parsed.dbPassword;
           if (parsed.productsQuery !== undefined) target.config.firebird.productsQuery = parsed.productsQuery;
+          if (parsed.invoicesQuery !== undefined) target.config.firebird.invoicesQuery = parsed.invoicesQuery;
         } else if (target.config.erpType === 'eptus_mysql') {
           target.config.mysql = target.config.mysql || {};
-          if (parsed.dbTarget !== undefined) target.config.mysql.host = parsed.dbTarget;
+          if (parsed.dbHost !== undefined) target.config.mysql.host = parsed.dbHost;
+          if (parsed.dbPort !== undefined) target.config.mysql.port = Number(parsed.dbPort);
+          if (parsed.dbDatabase !== undefined) target.config.mysql.database = parsed.dbDatabase;
+          if (parsed.dbUser !== undefined) target.config.mysql.user = parsed.dbUser;
+          if (parsed.dbPassword) target.config.mysql.password = parsed.dbPassword;
           if (parsed.productsQuery !== undefined) target.config.mysql.productsQuery = parsed.productsQuery;
+          if (parsed.invoicesQuery !== undefined) target.config.mysql.invoicesQuery = parsed.invoicesQuery;
         }
         if (target.configPath && fs.existsSync(path.dirname(target.configPath))) {
           fs.writeFileSync(target.configPath, JSON.stringify(target.config, null, 2), 'utf8');

@@ -339,6 +339,122 @@ function openDesktopWindow(url) {
   c.unref();
 }
 
+function ensureTrayIcon(baseDir, uiUrl) {
+  if (process.platform !== 'win32') return;
+  const trayScript = path.join(baseDir, 'fiscototal-tray.ps1');
+  const lockFlag = path.join(baseDir, 'tray.pid');
+
+  // Avoid duplicate tray icons if already running
+  if (fs.existsSync(lockFlag)) {
+    try {
+      const oldPid = Number(fs.readFileSync(lockFlag, 'utf8').trim());
+      if (oldPid) {
+        process.kill(oldPid, 0);
+        return;
+      }
+    } catch {
+      // stale pid
+    }
+  }
+
+  const psContent = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$PID | Out-File -FilePath "${lockFlag.replace(/\\/g, '\\\\')}" -Encoding ascii -Force
+
+$icon = New-Object System.Windows.Forms.NotifyIcon
+$icon.Icon = [System.Drawing.SystemIcons]::Shield
+$icon.Text = "FiscoTotal Agent - Iniciando..."
+$icon.Visible = $true
+
+$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$openItem = $menu.Items.Add("Abrir FiscoTotal Agent")
+$syncItem = $menu.Items.Add("Sincronizar Agora")
+$exitItem = $menu.Items.Add("Ocultar Icone da Bandeja")
+$icon.ContextMenuStrip = $menu
+
+$openAction = {
+  $edge = @("\${env:ProgramFiles(x86)}\\Microsoft\\Edge\\Application\\msedge.exe", "\${env:ProgramFiles}\\Microsoft\\Edge\\Application\\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if ($edge) { Start-Process $edge -ArgumentList "--app=${uiUrl}", "--window-size=470,740" }
+  else { Start-Process "${uiUrl}" }
+}
+
+$openItem.Add_Click($openAction)
+$icon.Add_DoubleClick($openAction)
+$syncItem.Add_Click({
+  try { Invoke-RestMethod -Uri "${uiUrl}/api/sync-now" -Method POST -Body "{}" -ContentType "application/json" -TimeoutSec 3 | Out-Null } catch {}
+})
+$exitItem.Add_Click({
+  $icon.Visible = $false
+  $icon.Dispose()
+  [System.Windows.Forms.Application]::Exit()
+})
+
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 5000
+$timer.Add_Tick({
+  try {
+    $st = Invoke-RestMethod -Uri "${uiUrl}/api/state" -TimeoutSec 2
+    $cnt = ($st.instances | Measure-Object).Count
+    if ($cnt -eq 0) { $icon.Text = "FiscoTotal Agent - Sem token" }
+    else {
+      $on = ($st.instances | Where-Object { $_.connected -eq $true } | Measure-Object).Count
+      $q = ($st.instances | Measure-Object -Property queuePending -Sum).Sum
+      $icon.Text = "FiscoTotal: $on/$cnt Online | Fila: $q"
+    }
+  } catch {
+    $icon.Text = "FiscoTotal Agent - Offline"
+  }
+})
+$timer.Start()
+
+[System.Windows.Forms.Application]::Run()
+`;
+  fs.writeFileSync(trayScript, psContent, 'utf8');
+  const child = spawn(
+    'powershell.exe',
+    ['-WindowStyle', 'Hidden', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', trayScript],
+    { detached: true, stdio: 'ignore', windowsHide: true }
+  );
+  child.unref();
+}
+
+function registerWindowsServiceTask(exePath) {
+  if (process.platform !== 'win32') return;
+  try {
+    execFileSync(
+      'schtasks',
+      [
+        '/Create',
+        '/TN',
+        'FiscoTotal-Agent-Service',
+        '/TR',
+        `"${exePath}" --bg-daemon`,
+        '/SC',
+        'ONSTART',
+        '/RU',
+        'SYSTEM',
+        '/RL',
+        'HIGHEST',
+        '/F',
+      ],
+      { stdio: 'pipe' }
+    );
+    console.log('[AGENTE] Serviço Windows "FiscoTotal-Agent-Service" registrado (inicia oculto com o Windows).');
+  } catch (err) {
+    console.warn(`[AGENTE] Aviso: não foi possível registrar serviço (${err.message}). Execute como Administrador.`);
+  }
+}
+
+async function isUiServerRunning(port = 13303) {
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/state`, { signal: AbortSignal.timeout(1200) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 function createRunner(id, configPath, config) {
   const store = new LocalQueueStore(config.sqlitePath);
   const status = {
@@ -381,6 +497,42 @@ async function main() {
     return;
   }
 
+  if (args['install-service']) {
+    if (isPackagedExe()) {
+      registerWindowsServiceTask(process.execPath);
+    }
+    return;
+  }
+
+  // If double-clicked on Windows (no flags) and packaged as .exe, run daemon hidden + tray + open window, then exit console!
+  const isDefaultDoubleClick =
+    !args.setup && !args.config && !args.list && !args['bg-daemon'] && !args.ui && !args['no-ui'] && isPackagedExe() && process.platform === 'win32';
+
+  if (isDefaultDoubleClick) {
+    const uiUrl = 'http://127.0.0.1:13303';
+    const alreadyUp = await isUiServerRunning(13303);
+    if (!alreadyUp) {
+      spawn(
+        'powershell.exe',
+        [
+          '-WindowStyle',
+          'Hidden',
+          '-NoProfile',
+          '-Command',
+          `Start-Process -FilePath '${process.execPath.replace(/'/g, "''")}' -ArgumentList '--bg-daemon' -WindowStyle Hidden`,
+        ],
+        { detached: true, stdio: 'ignore', windowsHide: true }
+      ).unref();
+      for (let i = 0; i < 15; i += 1) {
+        await new Promise((r) => setTimeout(r, 300));
+        if (await isUiServerRunning(13303)) break;
+      }
+    }
+    ensureTrayIcon(baseDir, uiUrl);
+    openDesktopWindow(uiUrl);
+    return;
+  }
+
   let entriesToRun = [];
   if (args.setup) {
     const res = runSetup(args, baseDir);
@@ -409,8 +561,9 @@ async function main() {
 
   const runners = entriesToRun.map((e) => createRunner(e.id, e.configPath, e.config));
 
-  const shouldOpenUi = Boolean(args.ui || (!args.config && !args.setup && !args['no-ui']));
-  if (shouldOpenUi) {
+  const isBgDaemon = Boolean(args['bg-daemon']);
+  const shouldStartUiServer = Boolean(isBgDaemon || args.ui || (!args.config && !args.setup && !args['no-ui']));
+  if (shouldStartUiServer) {
     const { port } = await startAgentUiServer({
       runners,
       onSyncNow: (r) => runSyncCycle(r.config, r.store, r.status),
@@ -442,7 +595,10 @@ async function main() {
     });
     const uiUrl = `http://127.0.0.1:${port}`;
     console.log(`[AGENTE] Painel visual disponível em ${uiUrl}`);
-    openDesktopWindow(uiUrl);
+    if (!isBgDaemon) {
+      ensureTrayIcon(baseDir, uiUrl);
+      openDesktopWindow(uiUrl);
+    }
   } else if (runners.length === 0) {
     console.log('[AGENTE] Nenhum conector configurado. Execute sem --no-ui para abrir o painel e informar o token.');
   }
