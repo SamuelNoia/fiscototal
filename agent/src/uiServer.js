@@ -224,8 +224,37 @@ function buildUiHtml() {
     </div>
 
     <div class="actions-row">
-      <button id="btn-switch-profile" class="pill-btn">&#8644; Trocar Perfil (<span id="prof-count">1</span>)</button>
+      <button id="btn-switch-profile" class="pill-btn">&#8644; Trocar Perfil (<span id="prof-count">0</span>)</button>
+      <button id="btn-add-profile" class="pill-btn">&#43; Adicionar Token</button>
       <button id="btn-edit-erp" class="pill-btn">&#9881; Configurar ERP</button>
+    </div>
+
+    <div id="panel-add-profile" class="panel hidden">
+      <div style="font-weight:700;margin-bottom:10px">Conectar Novo Agente (Cole o Token do FiscoTotal)</div>
+      <form id="add-profile-form">
+        <div class="field">
+          <label>URL do Servidor FiscoTotal</label>
+          <input id="add-url" required value="https://fiscototal.zmateriais.com.br" placeholder="https://seu-fiscototal.com.br" />
+        </div>
+        <div class="field">
+          <label>Token do Conector (copiado do FiscoTotal)</label>
+          <input id="add-token" required placeholder="ftc_..." />
+        </div>
+        <div class="field">
+          <label>Sistema / Banco ERP</label>
+          <select id="add-erp">
+            <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+            <option value="eptus_mysql">Eptus (MySQL)</option>
+            <option value="xml_folder">Pasta XML Local</option>
+            <option value="custom_sql">SQL Customizado</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Pasta de XMLs (opcional)</label>
+          <input id="add-xml" value="C:\\XML\\Autorizados" />
+        </div>
+        <button type="submit" class="btn-connect" style="padding:10px;font-size:13.5px">Salvar e Conectar</button>
+      </form>
     </div>
 
     <div id="panel-profiles" class="panel hidden">
@@ -281,12 +310,22 @@ function buildUiHtml() {
 
       if (!activeId && instances.length > 0) activeId = instances[0].id;
       const cur = instances.find((x) => x.id === activeId) || instances[0];
-      if (!cur) return;
-      activeId = cur.id;
-
       const banner = document.getElementById('status-banner');
       const dot = document.getElementById('status-dot');
       const btn = document.getElementById('btn-main-action');
+
+      if (!cur) {
+        banner.className = 'status-banner paused';
+        banner.textContent = 'Nenhum conector configurado';
+        dot.className = 'dot paused';
+        document.getElementById('prof-title').textContent = 'Informe o Token abaixo para iniciar';
+        document.getElementById('prof-sub').textContent = 'Copie o token em Empresas & SEFAZ → Conectores / Logs';
+        btn.textContent = 'Informar Token';
+        btn.className = 'btn-connect';
+        document.getElementById('panel-add-profile').classList.remove('hidden');
+        return;
+      }
+      activeId = cur.id;
 
       banner.className = 'status-banner';
       dot.className = 'dot';
@@ -343,8 +382,37 @@ function buildUiHtml() {
     }
 
     document.getElementById('btn-main-action').addEventListener('click', async () => {
-      if (!activeId) return;
+      if (!activeId) {
+        document.getElementById('panel-add-profile').classList.remove('hidden');
+        document.getElementById('add-token').focus();
+        return;
+      }
       await api('/api/toggle', { method: 'POST', body: JSON.stringify({ id: activeId }) });
+      await refresh();
+    });
+
+    document.getElementById('btn-add-profile').addEventListener('click', () => {
+      document.getElementById('panel-add-profile').classList.toggle('hidden');
+    });
+
+    document.getElementById('add-profile-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const res = await api('/api/add-profile', {
+        method: 'POST',
+        body: JSON.stringify({
+          serverUrl: document.getElementById('add-url').value,
+          connectorToken: document.getElementById('add-token').value,
+          erpType: document.getElementById('add-erp').value,
+          xmlPath: document.getElementById('add-xml').value,
+        }),
+      });
+      if (res.error) {
+        alert(res.error);
+        return;
+      }
+      activeId = res.id;
+      document.getElementById('add-token').value = '';
+      document.getElementById('panel-add-profile').classList.add('hidden');
       await refresh();
     });
 
@@ -397,7 +465,7 @@ function buildUiHtml() {
 </html>`;
 }
 
-function startAgentUiServer({ runners, onSyncNow, onConfigUpdated, preferredPort = 13303 }) {
+function startAgentUiServer({ runners, onSyncNow, onConfigUpdated, onAddProfile, preferredPort = 13303 }) {
   const html = buildUiHtml();
 
   const server = http.createServer((req, res) => {
@@ -445,6 +513,18 @@ function startAgentUiServer({ runners, onSyncNow, onConfigUpdated, preferredPort
         parsed = body ? JSON.parse(body) : {};
       } catch {
         // ignore
+      }
+
+      if (urlPath === '/api/add-profile' && req.method === 'POST') {
+        try {
+          if (!onAddProfile) throw new Error('Adição de perfil não suportada.');
+          const created = await onAddProfile(parsed);
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: true, id: created.id }));
+        } catch (err) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ error: err.message }));
+        }
       }
 
       const target = runners.find((r) => r.id === parsed.id) || runners[0];

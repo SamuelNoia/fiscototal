@@ -323,13 +323,15 @@ async function runSyncCycle(config, store, status = {}) {
 
 function openDesktopWindow(url) {
   if (process.platform !== 'win32') return;
-  const edgePaths = [
+  const candidates = [
     path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
     path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft\\Edge\\Application\\msedge.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Google\\Chrome\\Application\\chrome.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Google\\Chrome\\Application\\chrome.exe'),
   ];
-  const edgeExe = edgePaths.find((p) => fs.existsSync(p));
-  if (edgeExe) {
-    const c = spawn(edgeExe, [`--app=${url}`, '--window-size=470,700'], { detached: true, stdio: 'ignore' });
+  const browserExe = candidates.find((p) => fs.existsSync(p));
+  if (browserExe) {
+    const c = spawn(browserExe, [`--app=${url}`, '--window-size=470,720'], { detached: true, stdio: 'ignore' });
     c.unref();
     return;
   }
@@ -398,9 +400,6 @@ async function main() {
     entriesToRun = [{ id: path.basename(path.dirname(cfgPath)), configPath: cfgPath, config: cfg }];
   } else {
     const instances = discoverInstances(baseDir);
-    if (instances.length === 0) {
-      throw new Error(`Nenhum conector configurado em ${baseDir}. Execute com --setup --url <URL> --token <TOKEN> ou crie config.json.`);
-    }
     entriesToRun = instances.map((i) => ({
       id: i.id,
       configPath: i.configPath,
@@ -410,15 +409,42 @@ async function main() {
 
   const runners = entriesToRun.map((e) => createRunner(e.id, e.configPath, e.config));
 
-  const shouldOpenUi = Boolean(args.ui || (!args.config && !args.setup && !args['no-ui'] && process.platform === 'win32'));
+  const shouldOpenUi = Boolean(args.ui || (!args.config && !args.setup && !args['no-ui']));
   if (shouldOpenUi) {
     const { port } = await startAgentUiServer({
       runners,
       onSyncNow: (r) => runSyncCycle(r.config, r.store, r.status),
+      onAddProfile: async (parsed) => {
+        const res = runSetup(
+          {
+            url: parsed.serverUrl,
+            token: parsed.connectorToken,
+            erp: parsed.erpType || 'ecocentauro_firebird',
+            'xml-path': parsed.xmlPath || 'C:\\XML\\Autorizados',
+            foreground: true,
+          },
+          baseDir
+        );
+        const cfg = res[0];
+        const id = cfg.connectorToken.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 14);
+        const cfgPath = path.join(baseDir, 'instances', id, 'config.json');
+        const existing = runners.find((r) => r.id === id);
+        if (existing) {
+          existing.config = cfg;
+          existing.status.paused = false;
+          runSyncCycle(existing.config, existing.store, existing.status);
+          return existing;
+        }
+        const runner = createRunner(id, cfgPath, cfg);
+        runners.push(runner);
+        return runner;
+      },
     });
     const uiUrl = `http://127.0.0.1:${port}`;
     console.log(`[AGENTE] Painel visual disponível em ${uiUrl}`);
     openDesktopWindow(uiUrl);
+  } else if (runners.length === 0) {
+    console.log('[AGENTE] Nenhum conector configurado. Execute sem --no-ui para abrir o painel e informar o token.');
   }
 }
 

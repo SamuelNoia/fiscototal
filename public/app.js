@@ -2402,16 +2402,15 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
     custom_sql: 'SQL Customizado',
   };
 
-  const psInstallCmd = revealedToken
-    ? `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; if (!(Test-Path $exe)) { Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe }; & $exe --setup --url "${window.location.origin}" --token "${revealedToken}" --erp "${revealedErpType}" --interval 15000`
-    : '';
+  const psInstallCmd = `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; if (!(Test-Path $exe)) { Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe }; $ws=New-Object -ComObject WScript.Shell; $lnk=$ws.CreateShortcut(([Environment]::GetFolderPath('Desktop'))+"\\FiscoTotal Agent.lnk"); $lnk.TargetPath=$exe; $lnk.WorkingDirectory=$dir; $lnk.Save(); Start-Process -FilePath $exe`;
 
   openModal(
     `Conectores / Agentes Locais — ${company.razao_social}`,
     `
     <div class="stack-md">
-      <div class="alert alert-info">
-        Cadastre um ou mais agentes locais (redundância) para conectar o ERP da empresa via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Produtos do ERP sincronizados: <strong>${data.erp_products_count || 0}</strong>.
+      <div class="alert alert-info row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span>Cadastre um ou mais agentes locais (redundância) para conectar o ERP via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Produtos sincronizados: <strong>${data.erp_products_count || 0}</strong>.</span>
+        <button type="button" id="btn-copy-ps-always" class="btn btn-success btn-sm">Copiar Instalador PowerShell (.exe)</button>
       </div>
 
       ${
@@ -2565,6 +2564,10 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
   `,
     true
   );
+
+  document.getElementById('btn-copy-ps-always').addEventListener('click', () => {
+    copyTextToClipboard(psInstallCmd, 'Instalador PowerShell (.exe)');
+  });
 
   if (revealedToken) {
     document.getElementById('btn-copy-token').addEventListener('click', () => {
@@ -3210,16 +3213,15 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
     custom_sql: 'SQL Customizado',
   };
 
-  const psInstallCmd = revealedToken
-    ? `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; if (!(Test-Path $exe)) { Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe }; & $exe --setup --url "${window.location.origin}" --token "${revealedToken}" --erp "${revealedErpType}" --interval 15000`
-    : '';
+  const psInstallCmd = `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; if (!(Test-Path $exe)) { Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe }; $ws=New-Object -ComObject WScript.Shell; $lnk=$ws.CreateShortcut(([Environment]::GetFolderPath('Desktop'))+"\\FiscoTotal Agent.lnk"); $lnk.TargetPath=$exe; $lnk.WorkingDirectory=$dir; $lnk.Save(); Start-Process -FilePath $exe`;
 
   openModal(
     `Conectores / Agentes Locais — ${company.razao_social}`,
     `
     <div class="stack-md">
-      <div class="alert alert-info">
-        Cadastre um ou mais agentes locais (redundância) para conectar o ERP da empresa via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Produtos do ERP sincronizados: <strong>${data.erp_products_count || 0}</strong>.
+      <div class="alert alert-info row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <span>Cadastre um ou mais agentes locais (redundância) para conectar o ERP via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Produtos sincronizados: <strong>${data.erp_products_count || 0}</strong>.</span>
+        <button type="button" id="btn-copy-ps-always" class="btn btn-success btn-sm">Copiar Instalador PowerShell (.exe)</button>
       </div>
 
       ${
@@ -3373,6 +3375,10 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
   `,
     true
   );
+
+  document.getElementById('btn-copy-ps-always').addEventListener('click', () => {
+    copyTextToClipboard(psInstallCmd, 'Instalador PowerShell (.exe)');
+  });
 
   if (revealedToken) {
     document.getElementById('btn-copy-token').addEventListener('click', () => {
