@@ -161,6 +161,13 @@ class LocalQueueStore {
       this._saveJson();
     }
   }
+
+  getRecentLogs(limit = 25) {
+    if (this.mode === 'sqlite') {
+      return this.db.prepare('SELECT level, message, created_at FROM agent_logs ORDER BY id DESC LIMIT ?').all(limit);
+    }
+    return this.state.agent_logs.slice(-limit).reverse();
+  }
 }
 
 module.exports = {

@@ -6,6 +6,7 @@ const path = require('path');
 const { execFileSync, spawn } = require('child_process');
 const { LocalQueueStore } = require('./localStore');
 const { collectFromErp } = require('./adapters/erpAdapter');
+const { startAgentUiServer } = require('./uiServer');
 const pkg = require('../package.json');
 
 function isPackagedExe() {
@@ -240,7 +241,8 @@ async function getJson(config, endpoint) {
   return data;
 }
 
-async function runSyncCycle(config, store) {
+async function runSyncCycle(config, store, status = {}) {
+  if (status.paused) return;
   try {
     const queued = await collectFromErp(config, store);
     if (queued > 0) {
@@ -262,12 +264,15 @@ async function runSyncCycle(config, store) {
 
   const pendingCount = store.getPendingCount();
   try {
-    await postJson(config, '/api/connector/heartbeat', {
+    const hbRes = await postJson(config, '/api/connector/heartbeat', {
       agent_version: pkg.version,
       hostname: os.hostname(),
       local_ip: getLocalIp(),
       queue_pending: pendingCount,
     });
+    if (hbRes && hbRes.company && hbRes.company.razao_social) {
+      status.companyName = hbRes.company.razao_social;
+    }
 
     const batch = store.getPendingBatch(20);
     if (batch.length > 0) {
@@ -281,6 +286,7 @@ async function runSyncCycle(config, store) {
           invoices: invRows.map((r) => r.payload),
         });
         store.markSent([...xmlRows.map((r) => r.id), ...invRows.map((r) => r.id)]);
+        store.log('info', `Enviadas ${xmlRows.length + invRows.length} NF-e(s) para o FiscoTotal.`);
         console.log(`[AGENTE] Enviadas ${xmlRows.length + invRows.length} NF-e(s) da fila ${store.mode}.`);
       }
 
@@ -289,6 +295,7 @@ async function runSyncCycle(config, store) {
           products: pr.payload.products || [],
         });
         store.markSent([pr.id]);
+        store.log('info', `Sincronizados ${(pr.payload.products || []).length} produto(s) do ERP.`);
         console.log(`[AGENTE] Sincronizado lote de produtos ERP (${(pr.payload.products || []).length} itens).`);
       }
     }
@@ -301,24 +308,55 @@ async function runSyncCycle(config, store) {
         result: { processed_at: new Date().toISOString(), host: os.hostname() },
       });
     }
+    status.connected = true;
+    status.lastError = null;
+    status.lastSuccessAt = new Date().toISOString();
   } catch (err) {
+    status.connected = false;
+    status.lastError = err.message;
     const batchIds = store.getPendingBatch(20).map((r) => r.id);
     store.markFailed(batchIds, err.message);
+    store.log('error', `Falha de conexão: ${err.message}`);
     console.warn(`[AGENTE] Sem conexão com FiscoTotal (${err.message}). ${store.getPendingCount()} item(ns) preservado(s) no ${store.mode}; nova tentativa em ${config.syncIntervalMs / 1000}s.`);
   }
 }
 
-function startRunnerLoop(config) {
+function openDesktopWindow(url) {
+  if (process.platform !== 'win32') return;
+  const edgePaths = [
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft\\Edge\\Application\\msedge.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft\\Edge\\Application\\msedge.exe'),
+  ];
+  const edgeExe = edgePaths.find((p) => fs.existsSync(p));
+  if (edgeExe) {
+    const c = spawn(edgeExe, [`--app=${url}`, '--window-size=470,700'], { detached: true, stdio: 'ignore' });
+    c.unref();
+    return;
+  }
+  const c = spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true });
+  c.unref();
+}
+
+function createRunner(id, configPath, config) {
   const store = new LocalQueueStore(config.sqlitePath);
+  const status = {
+    connected: false,
+    paused: false,
+    companyName: '',
+    lastSuccessAt: null,
+    lastError: null,
+  };
   const tag = config.connectorToken.slice(0, 12);
   console.log(`[AGENTE:${tag}] FiscoTotal Agent v${pkg.version} iniciado (fila: ${store.mode}, intervalo: ${config.syncIntervalMs / 1000}s).`);
   console.log(`[AGENTE:${tag}] Servidor: ${config.serverUrl} | ERP: ${config.erpType}`);
 
   const loop = async () => {
-    await runSyncCycle(config, store);
+    await runSyncCycle(config, store, status);
     setTimeout(loop, config.syncIntervalMs);
   };
   loop();
+
+  return { id, configPath, config, store, status };
 }
 
 async function main() {
@@ -341,28 +379,46 @@ async function main() {
     return;
   }
 
-  let configsToRun = [];
+  let entriesToRun = [];
   if (args.setup) {
     const res = runSetup(args, baseDir);
     if (!res) return; // spawned in background
-    configsToRun = res;
+    entriesToRun = res.map((cfg) => ({
+      id: cfg.connectorToken.slice(0, 14),
+      configPath: null,
+      config: cfg,
+    }));
   } else if (args.config || process.env.FISCO_AGENT_CONFIG) {
     const cfgPath = path.resolve(args.config || process.env.FISCO_AGENT_CONFIG);
     if (!fs.existsSync(cfgPath)) {
       throw new Error(`Arquivo de configuração não encontrado: ${cfgPath}`);
     }
     const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    configsToRun = [normalizeConfig(raw, path.dirname(cfgPath))];
+    const cfg = normalizeConfig(raw, path.dirname(cfgPath));
+    entriesToRun = [{ id: path.basename(path.dirname(cfgPath)), configPath: cfgPath, config: cfg }];
   } else {
     const instances = discoverInstances(baseDir);
     if (instances.length === 0) {
       throw new Error(`Nenhum conector configurado em ${baseDir}. Execute com --setup --url <URL> --token <TOKEN> ou crie config.json.`);
     }
-    configsToRun = instances.map((i) => normalizeConfig(i.config, path.dirname(i.configPath)));
+    entriesToRun = instances.map((i) => ({
+      id: i.id,
+      configPath: i.configPath,
+      config: normalizeConfig(i.config, path.dirname(i.configPath)),
+    }));
   }
 
-  for (const cfg of configsToRun) {
-    startRunnerLoop(cfg);
+  const runners = entriesToRun.map((e) => createRunner(e.id, e.configPath, e.config));
+
+  const shouldOpenUi = Boolean(args.ui || (!args.config && !args.setup && !args['no-ui'] && process.platform === 'win32'));
+  if (shouldOpenUi) {
+    const { port } = await startAgentUiServer({
+      runners,
+      onSyncNow: (r) => runSyncCycle(r.config, r.store, r.status),
+    });
+    const uiUrl = `http://127.0.0.1:${port}`;
+    console.log(`[AGENTE] Painel visual disponível em ${uiUrl}`);
+    openDesktopWindow(uiUrl);
   }
 }
 

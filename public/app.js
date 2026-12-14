@@ -977,7 +977,37 @@ async function openInvoiceModal(invoiceId) {
 
       <div>
         <h4>Itens da Nota Fiscal (Como Chegou vs Ajuste Fiscal + Tributos Completos)</h4>
-        <div class="table-wrap">
+        <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
+      <div class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -1380,7 +1410,37 @@ async function renderRulesView() {
           <h3>Regras Cadastradas (${rules.length})</h3>
           <button id="rules-reval-all" type="button" class="btn btn-warning btn-sm">Revalidar Notas com Regras Atuais</button>
         </div>
-        <div class="table-wrap">
+        <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
+      <div class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -1682,6 +1742,36 @@ async function renderCompaniesView() {
 
     <div class="card">
       <div class="card-header"><h3>Empresas Gerenciadas (${companies.length})</h3></div>
+      <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead>
@@ -1751,6 +1841,36 @@ async function renderCompaniesView() {
 
     <div class="card">
       <div class="card-header"><h3>Últimas Sincronizações SEFAZ</h3></div>
+      <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
       <div class="table-wrap">
         ${
           syncLogs.length === 0
@@ -2129,6 +2249,36 @@ async function openNcmCatalogModal(company) {
         <button type="submit" class="btn btn-primary btn-sm">Salvar NCM na Matriz</button>
       </form>
 
+      <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead>
@@ -2305,6 +2455,36 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
         <button type="submit" class="btn btn-primary btn-sm">Adicionar Agente / Gerar Token</button>
       </form>
 
+      <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead>
@@ -2339,6 +2519,7 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
                     </td>
                     <td>
                       <div class="row-gap">
+                        <button class="btn btn-outline btn-sm" data-conn-edit="${c.id}">Editar</button>
                         <button class="btn btn-outline btn-sm" data-conn-toggle="${c.id}" data-active="${c.active}">${c.active ? 'Desativar' : 'Ativar'}</button>
                         <button class="btn btn-warning btn-sm" data-conn-regen="${c.id}">Novo Token</button>
                         <button class="btn btn-danger btn-sm" data-conn-del="${c.id}">Excluir</button>
@@ -2407,6 +2588,42 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
       });
       toast('Agente criado! Copie o token ou o comando PowerShell acima.', 'success');
       await openConnectorsModal(company, res.plain_token, res.connector.erp_type);
+      await renderCompaniesView();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.querySelectorAll('[data-conn-edit]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const c = connectors.find((x) => x.id === Number(b.dataset.connEdit));
+      if (!c) return;
+      document.getElementById('ce-id').value = c.id;
+      document.getElementById('ce-name').value = c.name;
+      document.getElementById('ce-erp').value = c.erp_type;
+      document.getElementById('ce-notes').value = c.notes || '';
+      document.getElementById('conn-edit-box').classList.remove('hidden');
+    });
+  });
+
+  document.getElementById('ce-cancel').addEventListener('click', () => {
+    document.getElementById('conn-edit-box').classList.add('hidden');
+  });
+
+  document.getElementById('conn-edit-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const cid = document.getElementById('ce-id').value;
+      await api(`/api/companies/${company.id}/connectors/${cid}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: document.getElementById('ce-name').value,
+          erp_type: document.getElementById('ce-erp').value,
+          notes: document.getElementById('ce-notes').value,
+        }),
+      });
+      toast('Conector atualizado!', 'success');
+      await openConnectorsModal(company);
       await renderCompaniesView();
     } catch (err) {
       toast(err.message, 'error');
@@ -2517,7 +2734,37 @@ async function renderUsersView() {
 
       <div class="card">
         <div class="card-header"><h3>Usuários Cadastrados (${users.length})</h3></div>
-        <div class="table-wrap">
+        <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
+      <div class="table-wrap">
           <table>
             <thead>
               <tr>
@@ -2810,6 +3057,36 @@ async function openNcmCatalogModal(company) {
         <button type="submit" class="btn btn-primary btn-sm">Salvar NCM na Matriz</button>
       </form>
 
+      <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead>
@@ -2986,6 +3263,36 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
         <button type="submit" class="btn btn-primary btn-sm">Adicionar Agente / Gerar Token</button>
       </form>
 
+      <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead>
@@ -3020,6 +3327,7 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
                     </td>
                     <td>
                       <div class="row-gap">
+                        <button class="btn btn-outline btn-sm" data-conn-edit="${c.id}">Editar</button>
                         <button class="btn btn-outline btn-sm" data-conn-toggle="${c.id}" data-active="${c.active}">${c.active ? 'Desativar' : 'Ativar'}</button>
                         <button class="btn btn-warning btn-sm" data-conn-regen="${c.id}">Novo Token</button>
                         <button class="btn btn-danger btn-sm" data-conn-del="${c.id}">Excluir</button>
@@ -3088,6 +3396,42 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
       });
       toast('Agente criado! Copie o token ou o comando PowerShell acima.', 'success');
       await openConnectorsModal(company, res.plain_token, res.connector.erp_type);
+      await renderCompaniesView();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.querySelectorAll('[data-conn-edit]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const c = connectors.find((x) => x.id === Number(b.dataset.connEdit));
+      if (!c) return;
+      document.getElementById('ce-id').value = c.id;
+      document.getElementById('ce-name').value = c.name;
+      document.getElementById('ce-erp').value = c.erp_type;
+      document.getElementById('ce-notes').value = c.notes || '';
+      document.getElementById('conn-edit-box').classList.remove('hidden');
+    });
+  });
+
+  document.getElementById('ce-cancel').addEventListener('click', () => {
+    document.getElementById('conn-edit-box').classList.add('hidden');
+  });
+
+  document.getElementById('conn-edit-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const cid = document.getElementById('ce-id').value;
+      await api(`/api/companies/${company.id}/connectors/${cid}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: document.getElementById('ce-name').value,
+          erp_type: document.getElementById('ce-erp').value,
+          notes: document.getElementById('ce-notes').value,
+        }),
+      });
+      toast('Conector atualizado!', 'success');
+      await openConnectorsModal(company);
       await renderCompaniesView();
     } catch (err) {
       toast(err.message, 'error');
@@ -3172,6 +3516,36 @@ async function renderReportsView() {
         <h3>Saldos Tributários (Créditos em Compras vs Débitos em Vendas)</h3>
         <span class="muted-sm">Compras: ${bal.compras.invoice_count || 0} NF(s) (${fmtMoney(bal.compras.total_value)}) | Vendas: ${bal.vendas.invoice_count || 0} NF(s) (${fmtMoney(bal.vendas.total_value)})</span>
       </div>
+      <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead>
@@ -3611,6 +3985,36 @@ async function renderKnowledgeView() {
 
     <div class="card">
       <div class="card-header"><h3>Fontes Normativas & Decisões Cadastradas (${sources.length})</h3></div>
+      <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead>
@@ -3841,6 +4245,36 @@ async function renderAdminAuditView() {
   main.innerHTML = `
     <div class="card">
       <div class="card-header"><h3>Últimos Eventos (${logs.length})</h3></div>
+      <div id="conn-edit-box" class="hidden" style="border:1px solid #3b82f6;background:#eff6ff;padding:12px;border-radius:8px">
+        <form id="conn-edit-form" class="stack-sm">
+          <input type="hidden" id="ce-id" />
+          <div class="row-gap" style="justify-content:space-between">
+            <strong>Editar Conector</strong>
+            <button type="button" id="ce-cancel" class="btn btn-ghost btn-sm">Cancelar</button>
+          </div>
+          <div class="grid-3" style="gap:10px">
+            <div class="field">
+              <label>Nome do Agente</label>
+              <input id="ce-name" required />
+            </div>
+            <div class="field">
+              <label>Sistema / Banco ERP</label>
+              <select id="ce-erp">
+                <option value="ecocentauro_firebird">EcoCentauro (Firebird)</option>
+                <option value="eptus_mysql">Eptus (MySQL)</option>
+                <option value="xml_folder">Pasta XML Local</option>
+                <option value="custom_sql">SQL Customizado</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Observações</label>
+              <input id="ce-notes" />
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Alterações</button>
+        </form>
+      </div>
+
       <div class="table-wrap">
         <table>
           <thead>
