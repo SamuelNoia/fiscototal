@@ -201,27 +201,72 @@ async function runDeterministicQuery(question, companyIds) {
     };
   }
 
-  // 5. Products / Sales by product
+  // 5. Products / Sales by product (searches both invoice_items AND company_erp_products)
   if (/\b(produto|produtos|vendid|venda|vendas|item|itens)\b/i.test(lower)) {
     const quoted = q.match(/["']([^"']+)["']/);
-    const term = quoted ? quoted[1].trim() : '';
-    const sql = term
-      ? `
-      SELECT
-        it.description AS produto,
-        it.ncm,
-        it.cst_csosn,
-        i.operation_type AS operacao,
-        COALESCE(SUM(it.quantity), 0)::numeric(14,2) AS quantidade,
-        COALESCE(SUM(it.total_value), 0)::numeric(14,2) AS valor_total,
-        COALESCE(SUM(it.icms_st_value), 0)::numeric(14,2) AS icms_st
-      FROM invoice_items it
-      JOIN invoices i ON i.id = it.invoice_id
-      WHERE i.company_id = ANY($1::int[]) AND it.description ILIKE $2
-      GROUP BY it.description, it.ncm, it.cst_csosn, i.operation_type
-      ORDER BY valor_total DESC
-      LIMIT 100`
-      : `
+    let term = quoted ? quoted[1].trim() : '';
+    if (!term) {
+      const words = lower
+        .replace(/[?!.,;:]/g, ' ')
+        .split(/\s+/)
+        .filter(
+          (w) =>
+            w.length >= 3 &&
+            ![
+              'quais', 'qual', 'que', 'sao', 'são', 'produto', 'produtos', 'item', 'itens',
+              'venda', 'vendas', 'vendido', 'vendidos', 'compra', 'compras', 'comprado',
+              'comprados', 'com', 'sem', 'por', 'para', 'dos', 'das', 'nos', 'nas', 'mais',
+              'menos', 'mostre', 'liste', 'listar', 'buscar', 'todos', 'todas', 'tem',
+            ].includes(w)
+        );
+      if (words.length > 0) term = words[words.length - 1];
+    }
+
+    const norm = (col) => `translate(lower(${col}), 'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc')`;
+    const normTerm = term
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+    if (term) {
+      const sql = `
+        SELECT
+          'NF-e' AS origem,
+          it.description AS produto,
+          it.ncm,
+          it.cst_csosn,
+          i.operation_type AS operacao,
+          COALESCE(SUM(it.quantity), 0)::numeric(14,2) AS quantidade,
+          COALESCE(SUM(it.total_value), 0)::numeric(14,2) AS valor_total,
+          COALESCE(SUM(it.icms_st_value), 0)::numeric(14,2) AS icms_st
+        FROM invoice_items it
+        JOIN invoices i ON i.id = it.invoice_id
+        WHERE i.company_id = ANY($1::int[]) AND ${norm('it.description')} LIKE $2
+        GROUP BY it.description, it.ncm, it.cst_csosn, i.operation_type
+        UNION ALL
+        SELECT
+          'Cadastro ERP' AS origem,
+          p.description AS produto,
+          p.ncm,
+          p.cst_csosn,
+          'catalogo' AS operacao,
+          1::numeric(14,2) AS quantidade,
+          COALESCE(p.sale_price, 0)::numeric(14,2) AS valor_total,
+          0::numeric(14,2) AS icms_st
+        FROM company_erp_products p
+        WHERE p.company_id = ANY($1::int[]) AND ${norm('p.description')} LIKE $2
+        ORDER BY valor_total DESC
+        LIMIT 100`;
+      const r = await query(sql, [companyIds, `%${normTerm}%`]);
+      return {
+        matched: true,
+        title: `Produtos encontrados para "${term}" (NF-es + Cadastro ERP)`,
+        sql: sql.trim(),
+        rows: r.rows,
+      };
+    }
+
+    const sql = `
       SELECT
         it.description AS produto,
         it.ncm,
@@ -237,10 +282,10 @@ async function runDeterministicQuery(question, companyIds) {
       GROUP BY it.description, it.ncm, it.cst_csosn
       ORDER BY valor_vendas DESC, valor_compras DESC
       LIMIT 50`;
-    const r = await query(sql, term ? [companyIds, `%${term}%`] : [companyIds]);
+    const r = await query(sql, [companyIds]);
     return {
       matched: true,
-      title: term ? `Movimentação do produto "${term}"` : 'Top Produtos (Compras x Vendas)',
+      title: 'Top Produtos (Compras x Vendas)',
       sql: sql.trim(),
       rows: r.rows,
     };
