@@ -419,6 +419,32 @@ $timer.Start()
   child.unref();
 }
 
+function writeUninstallerScript(baseDir) {
+  if (process.platform !== 'win32') return;
+  const batPath = path.join(baseDir, 'Desinstalar-FiscoTotal-Agent.bat');
+  const cleanDir = baseDir.replace(/\\+$/, '');
+  const batContent = `@echo off
+title Desinstalar FiscoTotal Agent
+echo ============================================
+echo   Desinstalando FiscoTotal Agent...
+echo ============================================
+taskkill /F /IM fiscototal-agent.exe >nul 2>&1
+if exist "%~dp0tray.pid" (
+  for /f "usebackq delims=" %%p in ("%~dp0tray.pid") do taskkill /F /PID %%p >nul 2>&1
+)
+for /f "tokens=1 delims=," %%t in ('schtasks /Query /FO CSV /NH ^| findstr /I "FiscoTotal-Agent"') do (
+  schtasks /Delete /TN %%t /F >nul 2>&1
+)
+del /F /Q "%USERPROFILE%\\Desktop\\FiscoTotal Agent.lnk" >nul 2>&1
+del /F /Q "%PUBLIC%\\Desktop\\FiscoTotal Agent.lnk" >nul 2>&1
+cd /d "%TEMP%"
+start "" /min cmd /c "timeout /t 2 /nobreak >nul & rmdir /s /q \\"${cleanDir}\\""
+echo FiscoTotal Agent e todos os arquivos foram removidos com sucesso!
+timeout /t 3 >nul
+`;
+  fs.writeFileSync(batPath, batContent.replace(/\n/g, '\r\n'), 'utf8');
+}
+
 function registerWindowsServiceTask(exePath) {
   if (process.platform !== 'win32') return;
   try {
@@ -498,6 +524,7 @@ async function main() {
   }
 
   if (args['install-service']) {
+    writeUninstallerScript(baseDir);
     if (isPackagedExe()) {
       registerWindowsServiceTask(process.execPath);
     }
@@ -509,22 +536,18 @@ async function main() {
     !args.setup && !args.config && !args.list && !args['bg-daemon'] && !args.ui && !args['no-ui'] && isPackagedExe() && process.platform === 'win32';
 
   if (isDefaultDoubleClick) {
+    writeUninstallerScript(baseDir);
     const uiUrl = 'http://127.0.0.1:13303';
     const alreadyUp = await isUiServerRunning(13303);
     if (!alreadyUp) {
-      spawn(
-        'powershell.exe',
-        [
-          '-WindowStyle',
-          'Hidden',
-          '-NoProfile',
-          '-Command',
-          `Start-Process -FilePath '${process.execPath.replace(/'/g, "''")}' -ArgumentList '--bg-daemon' -WindowStyle Hidden`,
-        ],
-        { detached: true, stdio: 'ignore', windowsHide: true }
-      ).unref();
-      for (let i = 0; i < 15; i += 1) {
-        await new Promise((r) => setTimeout(r, 300));
+      const child = spawn(process.execPath, ['--bg-daemon'], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.unref();
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 400));
         if (await isUiServerRunning(13303)) break;
       }
     }
@@ -606,7 +629,13 @@ async function main() {
 
 if (require.main === module) {
   main().catch((err) => {
-    console.error('[AGENTE] Falha fatal:', err.message);
+    const msg = `[AGENTE] Falha fatal: ${err.stack || err.message}\n`;
+    console.error(msg);
+    try {
+      fs.appendFileSync(path.join(getBaseDir(), 'agent-error.log'), `${new Date().toISOString()} ${msg}`, 'utf8');
+    } catch {
+      // ignore
+    }
     process.exit(1);
   });
 }

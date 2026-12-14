@@ -2402,7 +2402,7 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
     custom_sql: 'SQL Customizado',
   };
 
-  const psInstallCmd = `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; if (!(Test-Path $exe)) { Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe }; & $exe --install-service; $ws=New-Object -ComObject WScript.Shell; $lnk=$ws.CreateShortcut(([Environment]::GetFolderPath('Desktop'))+"\\FiscoTotal Agent.lnk"); $lnk.TargetPath=$exe; $lnk.WorkingDirectory=$dir; $lnk.WindowStyle=7; $lnk.Save(); Start-Process -FilePath $exe -WindowStyle Hidden`;
+  const psInstallCmd = `Stop-Process -Name "fiscototal-agent" -Force -ErrorAction SilentlyContinue; $dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe; & $exe --install-service; $ws=New-Object -ComObject WScript.Shell; $lnk=$ws.CreateShortcut(([Environment]::GetFolderPath('Desktop'))+"\\FiscoTotal Agent.lnk"); $lnk.TargetPath=$exe; $lnk.WorkingDirectory=$dir; $lnk.WindowStyle=7; $lnk.Save(); Start-Process -FilePath $exe -WindowStyle Hidden`;
 
   openModal(
     `Conectores / Agentes Locais — ${company.razao_social}`,
@@ -3213,7 +3213,7 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
     custom_sql: 'SQL Customizado',
   };
 
-  const psInstallCmd = `$dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; if (!(Test-Path $exe)) { Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe }; & $exe --install-service; $ws=New-Object -ComObject WScript.Shell; $lnk=$ws.CreateShortcut(([Environment]::GetFolderPath('Desktop'))+"\\FiscoTotal Agent.lnk"); $lnk.TargetPath=$exe; $lnk.WorkingDirectory=$dir; $lnk.WindowStyle=7; $lnk.Save(); Start-Process -FilePath $exe -WindowStyle Hidden`;
+  const psInstallCmd = `Stop-Process -Name "fiscototal-agent" -Force -ErrorAction SilentlyContinue; $dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe; & $exe --install-service; $ws=New-Object -ComObject WScript.Shell; $lnk=$ws.CreateShortcut(([Environment]::GetFolderPath('Desktop'))+"\\FiscoTotal Agent.lnk"); $lnk.TargetPath=$exe; $lnk.WorkingDirectory=$dir; $lnk.WindowStyle=7; $lnk.Save(); Start-Process -FilePath $exe -WindowStyle Hidden`;
 
   openModal(
     `Conectores / Agentes Locais — ${company.razao_social}`,
