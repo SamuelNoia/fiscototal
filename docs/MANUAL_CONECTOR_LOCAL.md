@@ -1,129 +1,53 @@
-# Manual de Instalação do Conector Local (Agente FiscoTotal)
+# Manual de Instalação e Administração do Conector Local (FiscoTotal Agent)
 
-O **Agente Conector Local (`fiscototal-agent`)** conecta o ERP da empresa (**EcoCentauro / Firebird**, **Eptus / MySQL** ou **Pasta de XMLs**) ao servidor **FiscoTotal** usando **HTTPS de saída (porta 443)**.
+O **FiscoTotal Agent (`fiscototal-agent.exe`)** conecta o ERP da empresa (**EcoCentauro / Firebird**, **Eptus / MySQL** ou **Pasta de XMLs**) ao servidor **FiscoTotal** usando **HTTPS de saída (porta 443)**:
 
-- **Não precisa abrir portas** no roteador ou firewall do cliente.
-- **Não precisa de VPN** (funciona atrás de CGNAT, IP dinâmico e Starlink/4G).
-- **Fila Offline em SQLite**: se a internet cair, o agente continua lendo e salvando os dados tratados no SQLite local e reenvia tudo automaticamente com tentativas a cada **15 segundos**.
-- **Redundância**: você pode instalar 2 ou mais agentes na mesma empresa (ex.: Servidor Principal + Caixa Backup); o FiscoTotal evita duplicidades pela chave de acesso da NF-e.
-
----
-
-## 1. Requisitos
-
-- **Node.js 22 ou superior** (recomendado para usar o SQLite nativo `node:sqlite`, sem compilação C++).
-- Acesso de leitura ao banco local (**Firebird** ou **MySQL**) ou à pasta onde o ERP salva os XMLs de NF-e/NFC-e.
-- Acesso de saída à internet na porta **443 (HTTPS)** para a URL do seu FiscoTotal.
+- **Executável Windows autônomo (`.exe`)**: não precisa instalar Node.js nem `npm` no cliente.
+- **Sem abrir portas no roteador e sem VPN**: funciona atrás de CGNAT, firewall e IP dinâmico.
+- **Administração Centralizada no Portal**: no agente você informa **apenas a URL e o Token**. Toda a configuração de banco (caminho `.fdb`, host, usuário, senha, pasta de XMLs, descoberta de tabelas, SQLs predefinidos e exportação para Excel) é feita direto no portal web do FiscoTotal!
+- **Serviço em Segundo Plano + Bandeja + Fila Offline SQLite**: roda oculto (sem CMD), fica na bandeja perto do relógio igual ao OpenVPN e guarda os dados tratados no SQLite local se a internet cair, sincronizando a cada **15 segundos**.
+- **Desinstalação Limpa**: na pasta `C:\FiscoTotal-Agent\` existe o arquivo `Desinstalar-FiscoTotal-Agent.bat` que encerra tudo, remove tarefas/atalho e apaga a própria pasta.
 
 ---
 
-## 2. Gerar o Token do Conector no FiscoTotal
+## 1. Gerar o Token e Instalar no Cliente Windows
 
-1. Acesse o FiscoTotal como **Contador** ou **Administrador**.
-2. Vá em **Empresas & SEFAZ** no menu lateral.
-3. Na linha da empresa desejada, clique em **Conectores / Logs**.
-4. Preencha:
-   - **Nome do Agente**: ex. `Servidor Principal` (ou `Caixa Backup` para redundância).
-   - **Sistema / Banco ERP**: escolha `EcoCentauro (Firebird)`, `Eptus (MySQL)`, `Pasta XML Local` ou `SQL Customizado`.
-5. Clique em **Adicionar Agente / Gerar Token**.
-6. **Copie o token exibido** (ex.: `ftc_...`). Ele é mostrado apenas uma vez por segurança (se perder, clique em **Novo Token**).
-
----
-
-## 3. Instalar e Configurar o Agente
-
-Copie a pasta `agent/` do repositório FiscoTotal para o servidor/PC da empresa (ou para a VPS de testes):
-
-```bash
-cd agent
-cp config.example.json config.json
-```
-
-Edite o arquivo `config.json`:
-
-```json
-{
-  "serverUrl": "https://seu-fiscototal.com.br",
-  "connectorToken": "COLE_AQUI_O_TOKEN_GERADO",
-  "erpType": "ecocentauro_firebird",
-  "syncIntervalMs": 15000,
-  "sqlitePath": "./data/fiscototal-agent.db",
-  "xmlFolder": {
-    "enabled": true,
-    "path": "C:\\EcoCentauro\\XML\\Autorizados"
-  }
-}
-```
-
-### Drivers opcionais por banco de dados
-
-- **EcoCentauro (Firebird `.fdb`)**:
-  ```bash
-  npm install node-firebird
-  ```
-  Configure o bloco `"firebird"` no `config.json` com `host`, `port` (`3050`), `database` (caminho do `.fdb`), `user` (`SYSDBA`) e `password`.
-
-- **Eptus (MySQL)**:
-  ```bash
-  npm install mysql2
-  ```
-  Configure `"erpType": "eptus_mysql"` e o bloco `"mysql"` no `config.json` com `host`, `port` (`3306`), `database`, `user` e `password` (recomendado usuário somente leitura).
-
-- **Somente Pasta de XMLs**:
-  Configure `"erpType": "xml_folder"` e aponte `"xmlFolder.path"` para a pasta onde ficam os `.xml`. Não precisa instalar nenhum driver extra.
+1. No portal do FiscoTotal, acesse **Empresas & SEFAZ → Conectores / Logs**.
+2. Preencha o nome do agente (ex.: `Servidor Principal`) e o sistema ERP, e clique em **Adicionar Agente / Gerar Token**.
+3. Clique em **Copiar Token** (guarde para colar no agente).
+4. Clique em **Copiar Instalador PowerShell (.exe)** e execute no **PowerShell (como Administrador)** no servidor/PC da empresa:
+   - Ele baixa `https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe` em `C:\FiscoTotal-Agent\`.
+   - Registra o serviço oculto `FiscoTotal-Agent-Service` (inicia com o Windows).
+   - Cria o atalho **FiscoTotal Agent** na Área de Trabalho e o desinstalador `Desinstalar-FiscoTotal-Agent.bat`.
+   - Abre a janela do **FiscoTotal Agent** pedindo o **Token**.
+5. Cole a **URL do FiscoTotal** e o **Token**, e clique em **Salvar e Conectar**. O status ficará verde (**Conectado ao FiscoTotal**) e o ícone aparecerá na bandeja perto do relógio.
 
 ---
 
-## 4. Executar e Deixar Rodando em Segundo Plano
+## 2. Configurar Banco de Dados, Tabelas e SQLs no Portal Web
 
-### Teste rápido (terminal)
-```bash
-node src/index.js
-```
-Você verá no console:
+No portal do FiscoTotal, em **Empresas & SEFAZ → Conectores / Logs**, clique no botão **Banco & SQLs** do conector desejado:
+
+1. **Conexão com Banco Local & Pasta XML**:
+   - Informe **Host / IP** (`127.0.0.1`), **Porta** (`3050` Firebird / `3306` MySQL), **Caminho do `.fdb` ou Nome do Banco** (ex.: `C:\ECOSIS\DADOS\ECODADOS.ECO`), **Usuário**, **Senha** e **Pasta de XMLs**.
+   - Clique em **Salvar Configuração Remota** (o agente recebe a configuração automaticamente em até 15 segundos).
+   - Clique em **Testar Banco & Listar Tabelas no Agente** para validar a conexão e visualizar todas as tabelas do ERP direto no portal.
+2. **SQLs Predefinidos & Exportação para Excel**:
+   - Cadastre suas consultas `SELECT` favoritas (ex.: *Produtos sem NCM*, *Vendas do Dia*, *Notas por CFOP*).
+   - Clique em **Executar** para rodar a consulta no banco do cliente em tempo real e clique em **Exportar Resultado para Excel (.csv)** para baixar a planilha.
+
+---
+
+## 3. Redundância (Múltiplos Conectores)
+
+Você pode cadastrar 2 ou mais conectores na mesma empresa (ex.: Servidor Principal + Caixa Backup) ou adicionar vários tokens na mesma máquina pelo botão **+ Adicionar Token** do agente. O FiscoTotal deduplica automaticamente pela chave de acesso da NF-e.
+
+---
+
+## 4. Desinstalação Completa
+
+Para remover completamente o agente do computador do cliente, execute como Administrador:
 ```text
-[AGENTE] FiscoTotal Agent v1.0.0 iniciado (fila: sqlite, intervalo: 15s).
-[AGENTE] Servidor: https://seu-fiscototal.com.br | ERP: ecocentauro_firebird
+C:\FiscoTotal-Agent\Desinstalar-FiscoTotal-Agent.bat
 ```
-
-### No Windows (Serviço em segundo plano com NSSM ou PM2)
-Com **PM2**:
-```powershell
-npm install -g pm2
-pm2 start src/index.js --name fiscototal-agent
-pm2 save
-```
-Ou com **NSSM** (Non-Sucking Service Manager) apontando para `node.exe` com argumento `C:\fiscototal-agent\src\index.js`.
-
-### No Linux / VPS (Systemd)
-Crie `/etc/systemd/system/fiscototal-agent.service`:
-```ini
-[Unit]
-Description=FiscoTotal Agente Conector Local
-After=network.target
-
-[Service]
-Type=simple
-WorkingDirectory=/opt/fiscototal/agent
-ExecStart=/usr/bin/node /opt/fiscototal/agent/src/index.js
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=multi-user.target
-```
-Ative e inicie:
-```bash
-sudo systemctl enable --now fiscototal-agent
-sudo journalctl -u fiscototal-agent -f
-```
-
----
-
-## 5. Monitoramento, Redundância e Fila Offline
-
-- No FiscoTotal (**Empresas & SEFAZ → Conectores / Logs**):
-  - **Status Online**: aparece verde quando o agente enviou heartbeat nos últimos 60 segundos.
-  - **Fila Offline**: mostra quantos lotes estão aguardando envio no SQLite local do cliente.
-  - **Logs**: registra cada envio de NF-e, sincronização de produtos e eventuais erros de leitura do banco local.
-- **Queda de internet**: se a conexão cair, o agente grava os registros tratados em `./data/fiscototal-agent.db` e tenta reenviar a cada **15 segundos** até normalizar.
+Ele encerra os processos, remove as tarefas agendadas, apaga o atalho da Área de Trabalho e remove toda a pasta `C:\FiscoTotal-Agent\`.

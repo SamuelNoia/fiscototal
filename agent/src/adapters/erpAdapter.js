@@ -26,6 +26,13 @@ function collectXmlFolder(config, store) {
   return queued;
 }
 
+function normalizeFirebirdDb(dbStr) {
+  let s = String(dbStr || '').trim();
+  // Strip accidental "127.0.0.1:" or "localhost:" prefix since host is passed separately
+  s = s.replace(/^(127\.0\.0\.1|localhost):(?=[\\/A-Za-z])/i, '');
+  return s;
+}
+
 async function collectFirebird(config, store) {
   let Firebird;
   try {
@@ -43,7 +50,7 @@ async function collectFirebird(config, store) {
         {
           host: fbCfg.host || '127.0.0.1',
           port: Number(fbCfg.port || 3050),
-          database: fbCfg.database,
+          database: normalizeFirebirdDb(fbCfg.database),
           user: fbCfg.user || 'SYSDBA',
           password: fbCfg.password || 'masterkey',
         },
@@ -159,7 +166,7 @@ async function discoverDatabaseTables(config) {
         {
           host: fbCfg.host || '127.0.0.1',
           port: Number(fbCfg.port || 3050),
-          database: fbCfg.database,
+          database: normalizeFirebirdDb(fbCfg.database),
           user: fbCfg.user || 'SYSDBA',
           password: fbCfg.password || 'masterkey',
         },
@@ -205,7 +212,64 @@ async function discoverDatabaseTables(config) {
   return [];
 }
 
+async function executeReadOnlySql(config, sqlText) {
+  const sql = String(sqlText || '').trim();
+  if (!/^(SELECT|WITH|SHOW)\b/i.test(sql)) {
+    throw new Error('Apenas consultas de leitura (SELECT / WITH / SHOW) são permitidas.');
+  }
+
+  let rows = [];
+  if (config.erpType === 'ecocentauro_firebird') {
+    const Firebird = require('node-firebird');
+    const fbCfg = config.firebird || {};
+    if (!fbCfg.database) throw new Error('Caminho do banco Firebird não configurado.');
+    rows = await new Promise((resolve, reject) => {
+      Firebird.attach(
+        {
+          host: fbCfg.host || '127.0.0.1',
+          port: Number(fbCfg.port || 3050),
+          database: normalizeFirebirdDb(fbCfg.database),
+          user: fbCfg.user || 'SYSDBA',
+          password: fbCfg.password || 'masterkey',
+        },
+        (err, db) => {
+          if (err) return reject(err);
+          db.query(sql, (qErr, resRows) => {
+            db.detach();
+            if (qErr) return reject(qErr);
+            resolve(resRows || []);
+          });
+        }
+      );
+    });
+  } else if (config.erpType === 'eptus_mysql') {
+    const mysql = require('mysql2/promise');
+    const myCfg = config.mysql || {};
+    if (!myCfg.database) throw new Error('Nome do banco MySQL não configurado.');
+    const conn = await mysql.createConnection({
+      host: myCfg.host || '127.0.0.1',
+      port: Number(myCfg.port || 3306),
+      database: myCfg.database,
+      user: myCfg.user || 'root',
+      password: myCfg.password || '',
+    });
+    try {
+      const [resRows] = await conn.query(sql);
+      rows = Array.isArray(resRows) ? resRows : [];
+    } finally {
+      await conn.end();
+    }
+  } else {
+    throw new Error(`Tipo de ERP "${config.erpType}" não suporta consulta SQL direta.`);
+  }
+
+  const limited = rows.slice(0, 1000);
+  const columns = limited.length > 0 ? Object.keys(limited[0]) : [];
+  return { columns, rows: limited, total_returned: limited.length, truncated: rows.length > 1000 };
+}
+
 module.exports = {
   collectFromErp,
   discoverDatabaseTables,
+  executeReadOnlySql,
 };

@@ -5,9 +5,47 @@ const os = require('os');
 const path = require('path');
 const { execFileSync, spawn } = require('child_process');
 const { LocalQueueStore } = require('./localStore');
-const { collectFromErp } = require('./adapters/erpAdapter');
+const { collectFromErp, discoverDatabaseTables, executeReadOnlySql } = require('./adapters/erpAdapter');
 const { startAgentUiServer } = require('./uiServer');
 const pkg = require('../package.json');
+
+function applyRemoteConfig(config, rc, configPath) {
+  if (!rc || typeof rc !== 'object') return;
+  let changed = false;
+  if (rc.erp_type && rc.erp_type !== config.erpType) {
+    config.erpType = rc.erp_type;
+    changed = true;
+  }
+  if (rc.xml_path !== undefined && rc.xml_path !== '') {
+    config.xmlFolder = config.xmlFolder || { enabled: true };
+    if (config.xmlFolder.path !== rc.xml_path) {
+      config.xmlFolder.path = rc.xml_path;
+      config.xmlFolder.enabled = true;
+      changed = true;
+    }
+  }
+  if (rc.db_database || rc.db_host || rc.db_user || rc.db_password || rc.products_query || rc.invoices_query) {
+    const targetKey = config.erpType === 'eptus_mysql' ? 'mysql' : 'firebird';
+    config[targetKey] = config[targetKey] || {};
+    const t = config[targetKey];
+    const next = {
+      host: rc.db_host || t.host || '127.0.0.1',
+      port: Number(rc.db_port || t.port || (targetKey === 'mysql' ? 3306 : 3050)),
+      database: rc.db_database || t.database || '',
+      user: rc.db_user || t.user || (targetKey === 'firebird' ? 'SYSDBA' : ''),
+      password: rc.db_password || t.password || '',
+      productsQuery: rc.products_query !== undefined ? rc.products_query : t.productsQuery || '',
+      invoicesQuery: rc.invoices_query !== undefined ? rc.invoices_query : t.invoicesQuery || '',
+    };
+    if (JSON.stringify(next) !== JSON.stringify(t)) {
+      config[targetKey] = next;
+      changed = true;
+    }
+  }
+  if (changed && configPath && fs.existsSync(path.dirname(configPath))) {
+    fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
+  }
+}
 
 function isPackagedExe() {
   try {
@@ -241,7 +279,7 @@ async function getJson(config, endpoint) {
   return data;
 }
 
-async function runSyncCycle(config, store, status = {}) {
+async function runSyncCycle(config, store, status = {}, configPath = null) {
   if (status.paused) return;
   try {
     const queued = await collectFromErp(config, store);
@@ -273,6 +311,9 @@ async function runSyncCycle(config, store, status = {}) {
     if (hbRes && hbRes.company && hbRes.company.razao_social) {
       status.companyName = hbRes.company.razao_social;
     }
+    if (hbRes && hbRes.remote_config) {
+      applyRemoteConfig(config, hbRes.remote_config, configPath);
+    }
 
     const batch = store.getPendingBatch(20);
     if (batch.length > 0) {
@@ -303,10 +344,28 @@ async function runSyncCycle(config, store, status = {}) {
     const cmdRes = await getJson(config, '/api/connector/commands');
     for (const cmd of cmdRes.commands || []) {
       console.log(`[AGENTE] Comando recebido: ${cmd.command_type} (#${cmd.id})`);
-      await postJson(config, `/api/connector/commands/${cmd.id}/ack`, {
-        status: 'done',
-        result: { processed_at: new Date().toISOString(), host: os.hostname() },
-      });
+      try {
+        let result = { processed_at: new Date().toISOString(), host: os.hostname() };
+        if (cmd.command_type === 'discover_tables') {
+          const tables = await discoverDatabaseTables(config);
+          result = { tables, count: tables.length };
+          store.log('info', `Descoberta de tabelas concluída: ${tables.length} tabela(s).`);
+        } else if (cmd.command_type === 'run_sql') {
+          const sqlRes = await executeReadOnlySql(config, cmd.payload && cmd.payload.sql_text);
+          result = sqlRes;
+          store.log('info', `Consulta SQL executada: ${sqlRes.total_returned} linha(s) retornada(s).`);
+        }
+        await postJson(config, `/api/connector/commands/${cmd.id}/ack`, {
+          status: 'done',
+          result,
+        });
+      } catch (cmdErr) {
+        store.log('error', `Erro no comando ${cmd.command_type}: ${cmdErr.message}`);
+        await postJson(config, `/api/connector/commands/${cmd.id}/ack`, {
+          status: 'error',
+          result: { error: cmdErr.message },
+        });
+      }
     }
     status.connected = true;
     status.lastError = null;
@@ -495,7 +554,7 @@ function createRunner(id, configPath, config) {
   console.log(`[AGENTE:${tag}] Servidor: ${config.serverUrl} | ERP: ${config.erpType}`);
 
   const loop = async () => {
-    await runSyncCycle(config, store, status);
+    await runSyncCycle(config, store, status, configPath);
     setTimeout(loop, config.syncIntervalMs);
   };
   loop();

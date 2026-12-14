@@ -3,8 +3,22 @@
 const crypto = require('crypto');
 const { query, withTransaction } = require('../db/pool');
 const { parseNFeXml } = require('../utils/xmlParser');
-const { cleanDigits } = require('../utils/crypto');
+const { cleanDigits, encryptBuffer, decryptBuffer } = require('../utils/crypto');
 const { ingestParsedNFe } = require('./invoiceService');
+
+function encryptSecret(plain) {
+  if (!plain) return '';
+  return encryptBuffer(Buffer.from(String(plain), 'utf8'));
+}
+
+function decryptSecret(enc) {
+  if (!enc) return '';
+  try {
+    return decryptBuffer(enc).toString('utf8');
+  } catch {
+    return '';
+  }
+}
 
 function hashConnectorToken(token) {
   return crypto.createHash('sha256').update(String(token || '')).digest('hex');
@@ -22,6 +36,7 @@ function computeConnectorStatus(conn) {
 }
 
 function sanitizeConnector(c) {
+  const cfg = c.db_config || {};
   return {
     id: c.id,
     company_id: c.company_id,
@@ -36,9 +51,35 @@ function sanitizeConnector(c) {
     hostname: c.hostname,
     local_ip: c.local_ip,
     queue_pending: c.queue_pending || 0,
+    db_config: {
+      xml_path: cfg.xml_path || '',
+      db_host: cfg.db_host || '127.0.0.1',
+      db_port: cfg.db_port || (c.erp_type === 'eptus_mysql' ? 3306 : 3050),
+      db_database: cfg.db_database || '',
+      db_user: cfg.db_user || '',
+      has_db_password: Boolean(cfg.db_password_enc),
+      products_query: cfg.products_query || '',
+      invoices_query: cfg.invoices_query || '',
+    },
+    discovered_tables: Array.isArray(c.discovered_tables) ? c.discovered_tables : [],
     notes: c.notes || '',
     created_at: c.created_at,
     updated_at: c.updated_at,
+  };
+}
+
+function buildRemoteConfigForAgent(c) {
+  const cfg = c.db_config || {};
+  return {
+    erp_type: c.erp_type,
+    xml_path: cfg.xml_path || '',
+    db_host: cfg.db_host || '127.0.0.1',
+    db_port: Number(cfg.db_port || (c.erp_type === 'eptus_mysql' ? 3306 : 3050)),
+    db_database: cfg.db_database || '',
+    db_user: cfg.db_user || '',
+    db_password: decryptSecret(cfg.db_password_enc),
+    products_query: cfg.products_query || '',
+    invoices_query: cfg.invoices_query || '',
   };
 }
 
@@ -400,21 +441,110 @@ async function getPendingCommands(connector) {
 
 async function ackCommand({ connector, commandId, status = 'done', result = {} }) {
   const safeStatus = ['done', 'error'].includes(status) ? status : 'done';
-  await query(
+  const upd = await query(
     `UPDATE connector_commands
      SET status = $1, result = $2::jsonb, executed_at = NOW()
-     WHERE id = $3 AND company_id = $4`,
+     WHERE id = $3 AND company_id = $4
+     RETURNING command_type`,
     [safeStatus, JSON.stringify(result), commandId, connector.company_id]
   );
+  if (upd.rows.length > 0 && upd.rows[0].command_type === 'discover_tables' && safeStatus === 'done' && Array.isArray(result.tables)) {
+    await query('UPDATE company_connectors SET discovered_tables = $1::jsonb, updated_at = NOW() WHERE id = $2', [
+      JSON.stringify(result.tables),
+      connector.id,
+    ]);
+  }
+}
+
+async function updateConnectorDbConfig({ companyId, connectorId, erp_type, dbConfig = {} }) {
+  const curRes = await query('SELECT * FROM company_connectors WHERE id = $1 AND company_id = $2', [connectorId, companyId]);
+  if (curRes.rows.length === 0) {
+    throw Object.assign(new Error('Conector não encontrado.'), { statusCode: 404 });
+  }
+  const prevCfg = curRes.rows[0].db_config || {};
+  const nextCfg = {
+    xml_path: dbConfig.xml_path !== undefined ? String(dbConfig.xml_path).trim() : prevCfg.xml_path || '',
+    db_host: dbConfig.db_host !== undefined ? String(dbConfig.db_host).trim() : prevCfg.db_host || '127.0.0.1',
+    db_port: dbConfig.db_port !== undefined ? Number(dbConfig.db_port) : prevCfg.db_port || 3050,
+    db_database: dbConfig.db_database !== undefined ? String(dbConfig.db_database).trim() : prevCfg.db_database || '',
+    db_user: dbConfig.db_user !== undefined ? String(dbConfig.db_user).trim() : prevCfg.db_user || '',
+    db_password_enc: dbConfig.db_password ? encryptSecret(dbConfig.db_password) : prevCfg.db_password_enc || '',
+    products_query: dbConfig.products_query !== undefined ? String(dbConfig.products_query).trim() : prevCfg.products_query || '',
+    invoices_query: dbConfig.invoices_query !== undefined ? String(dbConfig.invoices_query).trim() : prevCfg.invoices_query || '',
+  };
+
+  const upd = await query(
+    `UPDATE company_connectors
+     SET erp_type = COALESCE($1, erp_type),
+         db_config = $2::jsonb,
+         updated_at = NOW()
+     WHERE id = $3 AND company_id = $4
+     RETURNING *`,
+    [erp_type || null, JSON.stringify(nextCfg), connectorId, companyId]
+  );
+  return sanitizeConnector(upd.rows[0]);
+}
+
+async function enqueueConnectorCommand({ companyId, connectorId, commandType, payload = {}, actor }) {
+  const res = await query(
+    `INSERT INTO connector_commands (company_id, connector_id, command_type, payload, status, created_by)
+     VALUES ($1, $2, $3, $4::jsonb, 'pending', $5)
+     RETURNING *`,
+    [companyId, connectorId, commandType, JSON.stringify(payload), actor ? actor.id : null]
+  );
+  return res.rows[0];
+}
+
+async function getConnectorCommand({ companyId, commandId }) {
+  const res = await query('SELECT * FROM connector_commands WHERE id = $1 AND company_id = $2', [commandId, companyId]);
+  return res.rows[0] || null;
+}
+
+async function listSavedQueries({ companyId, connectorId }) {
+  const res = await query(
+    'SELECT * FROM connector_saved_queries WHERE company_id = $1 AND connector_id = $2 ORDER BY id DESC',
+    [companyId, connectorId]
+  );
+  return res.rows;
+}
+
+async function saveConnectorQuery({ companyId, connectorId, id, name, description, sql_text, actor }) {
+  if (id) {
+    const res = await query(
+      `UPDATE connector_saved_queries
+       SET name = $1, description = $2, sql_text = $3, updated_at = NOW()
+       WHERE id = $4 AND company_id = $5 AND connector_id = $6
+       RETURNING *`,
+      [name, description || null, sql_text, Number(id), companyId, connectorId]
+    );
+    return res.rows[0];
+  }
+  const res = await query(
+    `INSERT INTO connector_saved_queries (company_id, connector_id, name, description, sql_text, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING *`,
+    [companyId, connectorId, name, description || null, sql_text, actor ? actor.id : null]
+  );
+  return res.rows[0];
+}
+
+async function deleteConnectorQuery({ companyId, connectorId, queryId }) {
+  await query('DELETE FROM connector_saved_queries WHERE id = $1 AND company_id = $2 AND connector_id = $3', [
+    queryId,
+    companyId,
+    connectorId,
+  ]);
 }
 
 module.exports = {
   hashConnectorToken,
   generateConnectorToken,
   computeConnectorStatus,
+  buildRemoteConfigForAgent,
   listCompanyConnectors,
   createCompanyConnector,
   updateCompanyConnector,
+  updateConnectorDbConfig,
   regenerateConnectorToken,
   deleteCompanyConnector,
   authenticateConnector,
@@ -423,4 +553,9 @@ module.exports = {
   upsertErpProducts,
   getPendingCommands,
   ackCommand,
+  enqueueConnectorCommand,
+  getConnectorCommand,
+  listSavedQueries,
+  saveConnectorQuery,
+  deleteConnectorQuery,
 };

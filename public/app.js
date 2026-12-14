@@ -2518,6 +2518,7 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
                     </td>
                     <td>
                       <div class="row-gap">
+                        <button class="btn btn-primary btn-sm" data-conn-admin="${c.id}">Banco &amp; SQLs</button>
                         <button class="btn btn-outline btn-sm" data-conn-edit="${c.id}">Editar</button>
                         <button class="btn btn-outline btn-sm" data-conn-toggle="${c.id}" data-active="${c.active}">${c.active ? 'Desativar' : 'Ativar'}</button>
                         <button class="btn btn-warning btn-sm" data-conn-regen="${c.id}">Novo Token</button>
@@ -2597,6 +2598,13 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
     }
   });
 
+  document.querySelectorAll('[data-conn-admin]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const c = connectors.find((x) => x.id === Number(b.dataset.connAdmin));
+      if (c) openConnectorAdminModal(company, c);
+    });
+  });
+
   document.querySelectorAll('[data-conn-edit]').forEach((b) => {
     b.addEventListener('click', () => {
       const c = connectors.find((x) => x.id === Number(b.dataset.connEdit));
@@ -2673,6 +2681,319 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
       } catch (err) {
         toast(err.message, 'error');
       }
+    });
+  });
+}
+
+async function openConnectorAdminModal(company, connector) {
+  const { queries } = await api(`/api/companies/${company.id}/connectors/${connector.id}/queries`);
+  const cfg = connector.db_config || {};
+  const tables = connector.discovered_tables || [];
+  let lastQueryResult = null;
+
+  openModal(
+    `Administração Remota do Conector — ${connector.name} (${company.razao_social})`,
+    `
+    <div class="stack-md">
+      <div class="alert alert-info">
+        Configure aqui o banco de dados, senha e pasta XML. O agente local recebe essas configurações automaticamente pelo <strong>Token</strong>, sem precisar configurar o banco no servidor do cliente.
+      </div>
+
+      <form id="ca-db-form" class="stack-sm" style="border:1px solid var(--border);padding:12px;border-radius:8px">
+        <div style="font-weight:700">1. Conexão com Banco Local &amp; Pasta XML</div>
+        <div class="grid-3" style="gap:10px">
+          <div class="field">
+            <label>Sistema / ERP</label>
+            <select id="ca-erp">
+              <option value="ecocentauro_firebird" ${connector.erp_type === 'ecocentauro_firebird' ? 'selected' : ''}>EcoCentauro (Firebird)</option>
+              <option value="eptus_mysql" ${connector.erp_type === 'eptus_mysql' ? 'selected' : ''}>Eptus (MySQL)</option>
+              <option value="xml_folder" ${connector.erp_type === 'xml_folder' ? 'selected' : ''}>Pasta XML Local</option>
+              <option value="custom_sql" ${connector.erp_type === 'custom_sql' ? 'selected' : ''}>SQL Customizado</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Host / IP do Banco</label>
+            <input id="ca-host" value="${esc(cfg.db_host || '127.0.0.1')}" />
+          </div>
+          <div class="field">
+            <label>Porta</label>
+            <input id="ca-port" type="number" value="${esc(cfg.db_port || (connector.erp_type === 'eptus_mysql' ? 3306 : 3050))}" />
+          </div>
+        </div>
+        <div class="grid-2" style="gap:10px">
+          <div class="field">
+            <label>Caminho do .fdb (Firebird) ou Banco (MySQL)</label>
+            <input id="ca-db" value="${esc(cfg.db_database || '')}" placeholder="Ex.: C:\\ECOSIS\\DADOS\\ECODADOS.ECO" />
+          </div>
+          <div class="field">
+            <label>Pasta de XMLs Autorizados</label>
+            <input id="ca-xml" value="${esc(cfg.xml_path || '')}" placeholder="Ex.: C:\\ecosis\\nfe\\Arquivos\\04\\NFe" />
+          </div>
+        </div>
+        <div class="grid-2" style="gap:10px">
+          <div class="field">
+            <label>Usuário do Banco</label>
+            <input id="ca-user" value="${esc(cfg.db_user || 'SYSDBA')}" />
+          </div>
+          <div class="field">
+            <label>Senha do Banco ${cfg.has_db_password ? '(já cadastrada — deixe vazio para manter)' : ''}</label>
+            <input id="ca-pass" type="password" placeholder="••••••••" />
+          </div>
+        </div>
+        <div class="grid-2" style="gap:10px">
+          <div class="field">
+            <label>Query Automática de Produtos (opcional)</label>
+            <textarea id="ca-prod-sql" rows="2" placeholder="SELECT FIRST 200 CODIGO AS erp_code, DESCRICAO AS description, NCM AS ncm FROM PRODUTOS">${esc(cfg.products_query || '')}</textarea>
+          </div>
+          <div class="field">
+            <label>Query Automática de NF-es (opcional)</label>
+            <textarea id="ca-inv-sql" rows="2" placeholder="SELECT ... AS access_key, ... AS raw_xml">${esc(cfg.invoices_query || '')}</textarea>
+          </div>
+        </div>
+        <div class="row-gap">
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Configuração Remota</button>
+          <button type="button" id="ca-test-db" class="btn btn-warning btn-sm">Testar Banco &amp; Listar Tabelas no Agente</button>
+        </div>
+        <div id="ca-tables-box" class="muted-sm" style="margin-top:6px;max-height:110px;overflow:auto">
+          ${tables.length > 0 ? `<strong>Tabelas descobertas (${tables.length}):</strong> <span class="mono">${esc(tables.join(', '))}</span>` : 'Nenhuma tabela listada ainda.'}
+        </div>
+      </form>
+
+      <div style="border:1px solid var(--border);padding:12px;border-radius:8px" class="stack-sm">
+        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap">
+          <strong>2. SQLs Predefinidos &amp; Consulta Remota (Exportar Excel)</strong>
+          <button type="button" id="ca-export-excel" class="btn btn-success btn-sm" disabled>Exportar Resultado para Excel (.csv)</button>
+        </div>
+
+        <form id="ca-save-sql-form" class="grid-3" style="gap:8px;align-items:end">
+          <div class="field">
+            <label>Nome do SQL Predefinido</label>
+            <input id="ca-sql-name" required placeholder="Ex.: Produtos sem NCM" />
+          </div>
+          <div class="field">
+            <label>Descrição (opcional)</label>
+            <input id="ca-sql-desc" placeholder="Auditoria cadastro" />
+          </div>
+          <button type="submit" class="btn btn-outline btn-sm">Salvar SQL na Lista</button>
+        </form>
+
+        <div class="field">
+          <label>SQL de Consulta (somente SELECT / WITH / SHOW)</label>
+          <textarea id="ca-sql-text" rows="3" class="mono" placeholder="SELECT FIRST 100 * FROM PRODUTOS"></textarea>
+        </div>
+        <div class="row-gap">
+          <button type="button" id="ca-run-sql" class="btn btn-primary btn-sm">Executar SQL no Cliente</button>
+          <span id="ca-sql-status" class="muted-sm"></span>
+        </div>
+
+        <div class="table-wrap" style="max-height:150px;overflow:auto">
+          <table>
+            <thead><tr><th>SQL Predefinido</th><th>Comando</th><th>Ações</th></tr></thead>
+            <tbody>
+              ${
+                queries.length === 0
+                  ? '<tr><td colspan="3" class="muted-sm">Nenhum SQL predefinido salvo ainda.</td></tr>'
+                  : queries
+                      .map(
+                        (q) => `
+                    <tr>
+                      <td><strong>${esc(q.name)}</strong><div class="muted-sm">${esc(q.description || '')}</div></td>
+                      <td class="mono muted-sm" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(q.sql_text)}</td>
+                      <td>
+                        <div class="row-gap">
+                          <button type="button" class="btn btn-outline btn-sm" data-sql-load="${q.id}">Carregar</button>
+                          <button type="button" class="btn btn-primary btn-sm" data-sql-exec="${q.id}">Executar</button>
+                          <button type="button" class="btn btn-danger btn-sm" data-sql-del="${q.id}">Excluir</button>
+                        </div>
+                      </td>
+                    </tr>
+                  `
+                      )
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+
+        <div id="ca-sql-result" class="table-wrap" style="max-height:240px;overflow:auto"></div>
+      </div>
+    </div>
+  `,
+    true
+  );
+
+  async function pollCommand(cmdId, statusEl, onDone) {
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const { command } = await api(`/api/companies/${company.id}/connectors/${connector.id}/commands/${cmdId}`);
+      if (command.status === 'done') {
+        onDone(null, command.result);
+        return;
+      }
+      if (command.status === 'error') {
+        onDone(command.result?.error || 'Erro ao executar no agente.');
+        return;
+      }
+      if (statusEl) statusEl.textContent = `Aguardando agente responder (${i + 1}/20)...`;
+    }
+    onDone('Tempo limite aguardando resposta do agente (verifique se o agente está Online).');
+  }
+
+  document.getElementById('ca-db-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api(`/api/companies/${company.id}/connectors/${connector.id}/config`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          erp_type: document.getElementById('ca-erp').value,
+          db_host: document.getElementById('ca-host').value,
+          db_port: Number(document.getElementById('ca-port').value || 3050),
+          db_database: document.getElementById('ca-db').value,
+          xml_path: document.getElementById('ca-xml').value,
+          db_user: document.getElementById('ca-user').value,
+          db_password: document.getElementById('ca-pass').value || undefined,
+          products_query: document.getElementById('ca-prod-sql').value,
+          invoices_query: document.getElementById('ca-inv-sql').value,
+        }),
+      });
+      connector = res.connector;
+      toast('Configuração salva! O agente receberá automaticamente no próximo ciclo (até 15s).', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('ca-test-db').addEventListener('click', async () => {
+    const box = document.getElementById('ca-tables-box');
+    box.textContent = 'Enviando comando de teste/descoberta de tabelas para o agente...';
+    try {
+      const { command } = await api(`/api/companies/${company.id}/connectors/${connector.id}/commands`, {
+        method: 'POST',
+        body: JSON.stringify({ command_type: 'discover_tables', payload: {} }),
+      });
+      await pollCommand(command.id, box, (errMsg, result) => {
+        if (errMsg) {
+          box.innerHTML = `<span class="badge badge-danger">${esc(errMsg)}</span>`;
+          return;
+        }
+        const tbls = result.tables || [];
+        box.innerHTML = tbls.length === 0
+          ? 'Conexão OK, nenhuma tabela encontrada.'
+          : `<strong>Conexão OK! Tabelas (${tbls.length}):</strong> <span class="mono">${esc(tbls.join(', '))}</span>`;
+      });
+    } catch (err) {
+      box.innerHTML = `<span class="badge badge-danger">${esc(err.message)}</span>`;
+    }
+  });
+
+  document.getElementById('ca-save-sql-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const sqlText = document.getElementById('ca-sql-text').value.trim();
+    if (!sqlText) {
+      toast('Digite o comando SQL antes de salvar.', 'error');
+      return;
+    }
+    try {
+      await api(`/api/companies/${company.id}/connectors/${connector.id}/queries`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('ca-sql-name').value,
+          description: document.getElementById('ca-sql-desc').value,
+          sql_text: sqlText,
+        }),
+      });
+      toast('SQL predefinido salvo!', 'success');
+      await openConnectorAdminModal(company, connector);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  async function runSqlRemote(sqlText) {
+    const statusEl = document.getElementById('ca-sql-status');
+    const resultEl = document.getElementById('ca-sql-result');
+    const exportBtn = document.getElementById('ca-export-excel');
+    exportBtn.disabled = true;
+    resultEl.innerHTML = '';
+    statusEl.textContent = 'Enviando SQL para o agente...';
+    try {
+      const { command } = await api(`/api/companies/${company.id}/connectors/${connector.id}/commands`, {
+        method: 'POST',
+        body: JSON.stringify({ command_type: 'run_sql', payload: { sql_text: sqlText } }),
+      });
+      await pollCommand(command.id, statusEl, (errMsg, result) => {
+        if (errMsg) {
+          statusEl.innerHTML = `<span class="badge badge-danger">${esc(errMsg)}</span>`;
+          return;
+        }
+        lastQueryResult = result;
+        const cols = result.columns || [];
+        const rows = result.rows || [];
+        statusEl.textContent = `${rows.length} linha(s) retornada(s)${result.truncated ? ' (limitado a 1000)' : ''}.`;
+        if (rows.length === 0) {
+          resultEl.innerHTML = '<p class="muted-sm">Consulta executada sem registros.</p>';
+          return;
+        }
+        exportBtn.disabled = false;
+        resultEl.innerHTML = `
+          <table>
+            <thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+            <tbody>
+              ${rows.slice(0, 200).map((r) => `<tr>${cols.map((c) => `<td class="mono">${esc(r[c] ?? '')}</td>`).join('')}</tr>`).join('')}
+            </tbody>
+          </table>
+        `;
+      });
+    } catch (err) {
+      statusEl.innerHTML = `<span class="badge badge-danger">${esc(err.message)}</span>`;
+    }
+  }
+
+  document.getElementById('ca-run-sql').addEventListener('click', () => {
+    const sqlText = document.getElementById('ca-sql-text').value.trim();
+    if (!sqlText) {
+      toast('Informe a consulta SQL.', 'error');
+      return;
+    }
+    runSqlRemote(sqlText);
+  });
+
+  document.getElementById('ca-export-excel').addEventListener('click', () => {
+    if (!lastQueryResult || !lastQueryResult.rows || lastQueryResult.rows.length === 0) return;
+    const cols = lastQueryResult.columns || Object.keys(lastQueryResult.rows[0]);
+    const csv = [
+      cols.join(';'),
+      ...lastQueryResult.rows.map((r) => cols.map((c) => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(';')),
+    ].join('\n');
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `fiscototal-consulta-sql-${connector.id}.csv`;
+    a.click();
+  });
+
+  document.querySelectorAll('[data-sql-load]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const q = queries.find((x) => x.id === Number(b.dataset.sqlLoad));
+      if (q) document.getElementById('ca-sql-text').value = q.sql_text;
+    });
+  });
+
+  document.querySelectorAll('[data-sql-exec]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const q = queries.find((x) => x.id === Number(b.dataset.sqlExec));
+      if (q) {
+        document.getElementById('ca-sql-text').value = q.sql_text;
+        runSqlRemote(q.sql_text);
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-sql-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api(`/api/companies/${company.id}/connectors/${connector.id}/queries/${b.dataset.sqlDel}`, { method: 'DELETE' });
+      toast('SQL removido.', 'info');
+      await openConnectorAdminModal(company, connector);
     });
   });
 }
@@ -3329,6 +3650,7 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
                     </td>
                     <td>
                       <div class="row-gap">
+                        <button class="btn btn-primary btn-sm" data-conn-admin="${c.id}">Banco &amp; SQLs</button>
                         <button class="btn btn-outline btn-sm" data-conn-edit="${c.id}">Editar</button>
                         <button class="btn btn-outline btn-sm" data-conn-toggle="${c.id}" data-active="${c.active}">${c.active ? 'Desativar' : 'Ativar'}</button>
                         <button class="btn btn-warning btn-sm" data-conn-regen="${c.id}">Novo Token</button>
@@ -3408,6 +3730,13 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
     }
   });
 
+  document.querySelectorAll('[data-conn-admin]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const c = connectors.find((x) => x.id === Number(b.dataset.connAdmin));
+      if (c) openConnectorAdminModal(company, c);
+    });
+  });
+
   document.querySelectorAll('[data-conn-edit]').forEach((b) => {
     b.addEventListener('click', () => {
       const c = connectors.find((x) => x.id === Number(b.dataset.connEdit));
@@ -3484,6 +3813,319 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
       } catch (err) {
         toast(err.message, 'error');
       }
+    });
+  });
+}
+
+async function openConnectorAdminModal(company, connector) {
+  const { queries } = await api(`/api/companies/${company.id}/connectors/${connector.id}/queries`);
+  const cfg = connector.db_config || {};
+  const tables = connector.discovered_tables || [];
+  let lastQueryResult = null;
+
+  openModal(
+    `Administração Remota do Conector — ${connector.name} (${company.razao_social})`,
+    `
+    <div class="stack-md">
+      <div class="alert alert-info">
+        Configure aqui o banco de dados, senha e pasta XML. O agente local recebe essas configurações automaticamente pelo <strong>Token</strong>, sem precisar configurar o banco no servidor do cliente.
+      </div>
+
+      <form id="ca-db-form" class="stack-sm" style="border:1px solid var(--border);padding:12px;border-radius:8px">
+        <div style="font-weight:700">1. Conexão com Banco Local &amp; Pasta XML</div>
+        <div class="grid-3" style="gap:10px">
+          <div class="field">
+            <label>Sistema / ERP</label>
+            <select id="ca-erp">
+              <option value="ecocentauro_firebird" ${connector.erp_type === 'ecocentauro_firebird' ? 'selected' : ''}>EcoCentauro (Firebird)</option>
+              <option value="eptus_mysql" ${connector.erp_type === 'eptus_mysql' ? 'selected' : ''}>Eptus (MySQL)</option>
+              <option value="xml_folder" ${connector.erp_type === 'xml_folder' ? 'selected' : ''}>Pasta XML Local</option>
+              <option value="custom_sql" ${connector.erp_type === 'custom_sql' ? 'selected' : ''}>SQL Customizado</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Host / IP do Banco</label>
+            <input id="ca-host" value="${esc(cfg.db_host || '127.0.0.1')}" />
+          </div>
+          <div class="field">
+            <label>Porta</label>
+            <input id="ca-port" type="number" value="${esc(cfg.db_port || (connector.erp_type === 'eptus_mysql' ? 3306 : 3050))}" />
+          </div>
+        </div>
+        <div class="grid-2" style="gap:10px">
+          <div class="field">
+            <label>Caminho do .fdb (Firebird) ou Banco (MySQL)</label>
+            <input id="ca-db" value="${esc(cfg.db_database || '')}" placeholder="Ex.: C:\\ECOSIS\\DADOS\\ECODADOS.ECO" />
+          </div>
+          <div class="field">
+            <label>Pasta de XMLs Autorizados</label>
+            <input id="ca-xml" value="${esc(cfg.xml_path || '')}" placeholder="Ex.: C:\\ecosis\\nfe\\Arquivos\\04\\NFe" />
+          </div>
+        </div>
+        <div class="grid-2" style="gap:10px">
+          <div class="field">
+            <label>Usuário do Banco</label>
+            <input id="ca-user" value="${esc(cfg.db_user || 'SYSDBA')}" />
+          </div>
+          <div class="field">
+            <label>Senha do Banco ${cfg.has_db_password ? '(já cadastrada — deixe vazio para manter)' : ''}</label>
+            <input id="ca-pass" type="password" placeholder="••••••••" />
+          </div>
+        </div>
+        <div class="grid-2" style="gap:10px">
+          <div class="field">
+            <label>Query Automática de Produtos (opcional)</label>
+            <textarea id="ca-prod-sql" rows="2" placeholder="SELECT FIRST 200 CODIGO AS erp_code, DESCRICAO AS description, NCM AS ncm FROM PRODUTOS">${esc(cfg.products_query || '')}</textarea>
+          </div>
+          <div class="field">
+            <label>Query Automática de NF-es (opcional)</label>
+            <textarea id="ca-inv-sql" rows="2" placeholder="SELECT ... AS access_key, ... AS raw_xml">${esc(cfg.invoices_query || '')}</textarea>
+          </div>
+        </div>
+        <div class="row-gap">
+          <button type="submit" class="btn btn-primary btn-sm">Salvar Configuração Remota</button>
+          <button type="button" id="ca-test-db" class="btn btn-warning btn-sm">Testar Banco &amp; Listar Tabelas no Agente</button>
+        </div>
+        <div id="ca-tables-box" class="muted-sm" style="margin-top:6px;max-height:110px;overflow:auto">
+          ${tables.length > 0 ? `<strong>Tabelas descobertas (${tables.length}):</strong> <span class="mono">${esc(tables.join(', '))}</span>` : 'Nenhuma tabela listada ainda.'}
+        </div>
+      </form>
+
+      <div style="border:1px solid var(--border);padding:12px;border-radius:8px" class="stack-sm">
+        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap">
+          <strong>2. SQLs Predefinidos &amp; Consulta Remota (Exportar Excel)</strong>
+          <button type="button" id="ca-export-excel" class="btn btn-success btn-sm" disabled>Exportar Resultado para Excel (.csv)</button>
+        </div>
+
+        <form id="ca-save-sql-form" class="grid-3" style="gap:8px;align-items:end">
+          <div class="field">
+            <label>Nome do SQL Predefinido</label>
+            <input id="ca-sql-name" required placeholder="Ex.: Produtos sem NCM" />
+          </div>
+          <div class="field">
+            <label>Descrição (opcional)</label>
+            <input id="ca-sql-desc" placeholder="Auditoria cadastro" />
+          </div>
+          <button type="submit" class="btn btn-outline btn-sm">Salvar SQL na Lista</button>
+        </form>
+
+        <div class="field">
+          <label>SQL de Consulta (somente SELECT / WITH / SHOW)</label>
+          <textarea id="ca-sql-text" rows="3" class="mono" placeholder="SELECT FIRST 100 * FROM PRODUTOS"></textarea>
+        </div>
+        <div class="row-gap">
+          <button type="button" id="ca-run-sql" class="btn btn-primary btn-sm">Executar SQL no Cliente</button>
+          <span id="ca-sql-status" class="muted-sm"></span>
+        </div>
+
+        <div class="table-wrap" style="max-height:150px;overflow:auto">
+          <table>
+            <thead><tr><th>SQL Predefinido</th><th>Comando</th><th>Ações</th></tr></thead>
+            <tbody>
+              ${
+                queries.length === 0
+                  ? '<tr><td colspan="3" class="muted-sm">Nenhum SQL predefinido salvo ainda.</td></tr>'
+                  : queries
+                      .map(
+                        (q) => `
+                    <tr>
+                      <td><strong>${esc(q.name)}</strong><div class="muted-sm">${esc(q.description || '')}</div></td>
+                      <td class="mono muted-sm" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(q.sql_text)}</td>
+                      <td>
+                        <div class="row-gap">
+                          <button type="button" class="btn btn-outline btn-sm" data-sql-load="${q.id}">Carregar</button>
+                          <button type="button" class="btn btn-primary btn-sm" data-sql-exec="${q.id}">Executar</button>
+                          <button type="button" class="btn btn-danger btn-sm" data-sql-del="${q.id}">Excluir</button>
+                        </div>
+                      </td>
+                    </tr>
+                  `
+                      )
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+
+        <div id="ca-sql-result" class="table-wrap" style="max-height:240px;overflow:auto"></div>
+      </div>
+    </div>
+  `,
+    true
+  );
+
+  async function pollCommand(cmdId, statusEl, onDone) {
+    for (let i = 0; i < 20; i += 1) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const { command } = await api(`/api/companies/${company.id}/connectors/${connector.id}/commands/${cmdId}`);
+      if (command.status === 'done') {
+        onDone(null, command.result);
+        return;
+      }
+      if (command.status === 'error') {
+        onDone(command.result?.error || 'Erro ao executar no agente.');
+        return;
+      }
+      if (statusEl) statusEl.textContent = `Aguardando agente responder (${i + 1}/20)...`;
+    }
+    onDone('Tempo limite aguardando resposta do agente (verifique se o agente está Online).');
+  }
+
+  document.getElementById('ca-db-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api(`/api/companies/${company.id}/connectors/${connector.id}/config`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          erp_type: document.getElementById('ca-erp').value,
+          db_host: document.getElementById('ca-host').value,
+          db_port: Number(document.getElementById('ca-port').value || 3050),
+          db_database: document.getElementById('ca-db').value,
+          xml_path: document.getElementById('ca-xml').value,
+          db_user: document.getElementById('ca-user').value,
+          db_password: document.getElementById('ca-pass').value || undefined,
+          products_query: document.getElementById('ca-prod-sql').value,
+          invoices_query: document.getElementById('ca-inv-sql').value,
+        }),
+      });
+      connector = res.connector;
+      toast('Configuração salva! O agente receberá automaticamente no próximo ciclo (até 15s).', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('ca-test-db').addEventListener('click', async () => {
+    const box = document.getElementById('ca-tables-box');
+    box.textContent = 'Enviando comando de teste/descoberta de tabelas para o agente...';
+    try {
+      const { command } = await api(`/api/companies/${company.id}/connectors/${connector.id}/commands`, {
+        method: 'POST',
+        body: JSON.stringify({ command_type: 'discover_tables', payload: {} }),
+      });
+      await pollCommand(command.id, box, (errMsg, result) => {
+        if (errMsg) {
+          box.innerHTML = `<span class="badge badge-danger">${esc(errMsg)}</span>`;
+          return;
+        }
+        const tbls = result.tables || [];
+        box.innerHTML = tbls.length === 0
+          ? 'Conexão OK, nenhuma tabela encontrada.'
+          : `<strong>Conexão OK! Tabelas (${tbls.length}):</strong> <span class="mono">${esc(tbls.join(', '))}</span>`;
+      });
+    } catch (err) {
+      box.innerHTML = `<span class="badge badge-danger">${esc(err.message)}</span>`;
+    }
+  });
+
+  document.getElementById('ca-save-sql-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const sqlText = document.getElementById('ca-sql-text').value.trim();
+    if (!sqlText) {
+      toast('Digite o comando SQL antes de salvar.', 'error');
+      return;
+    }
+    try {
+      await api(`/api/companies/${company.id}/connectors/${connector.id}/queries`, {
+        method: 'POST',
+        body: JSON.stringify({
+          name: document.getElementById('ca-sql-name').value,
+          description: document.getElementById('ca-sql-desc').value,
+          sql_text: sqlText,
+        }),
+      });
+      toast('SQL predefinido salvo!', 'success');
+      await openConnectorAdminModal(company, connector);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  async function runSqlRemote(sqlText) {
+    const statusEl = document.getElementById('ca-sql-status');
+    const resultEl = document.getElementById('ca-sql-result');
+    const exportBtn = document.getElementById('ca-export-excel');
+    exportBtn.disabled = true;
+    resultEl.innerHTML = '';
+    statusEl.textContent = 'Enviando SQL para o agente...';
+    try {
+      const { command } = await api(`/api/companies/${company.id}/connectors/${connector.id}/commands`, {
+        method: 'POST',
+        body: JSON.stringify({ command_type: 'run_sql', payload: { sql_text: sqlText } }),
+      });
+      await pollCommand(command.id, statusEl, (errMsg, result) => {
+        if (errMsg) {
+          statusEl.innerHTML = `<span class="badge badge-danger">${esc(errMsg)}</span>`;
+          return;
+        }
+        lastQueryResult = result;
+        const cols = result.columns || [];
+        const rows = result.rows || [];
+        statusEl.textContent = `${rows.length} linha(s) retornada(s)${result.truncated ? ' (limitado a 1000)' : ''}.`;
+        if (rows.length === 0) {
+          resultEl.innerHTML = '<p class="muted-sm">Consulta executada sem registros.</p>';
+          return;
+        }
+        exportBtn.disabled = false;
+        resultEl.innerHTML = `
+          <table>
+            <thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+            <tbody>
+              ${rows.slice(0, 200).map((r) => `<tr>${cols.map((c) => `<td class="mono">${esc(r[c] ?? '')}</td>`).join('')}</tr>`).join('')}
+            </tbody>
+          </table>
+        `;
+      });
+    } catch (err) {
+      statusEl.innerHTML = `<span class="badge badge-danger">${esc(err.message)}</span>`;
+    }
+  }
+
+  document.getElementById('ca-run-sql').addEventListener('click', () => {
+    const sqlText = document.getElementById('ca-sql-text').value.trim();
+    if (!sqlText) {
+      toast('Informe a consulta SQL.', 'error');
+      return;
+    }
+    runSqlRemote(sqlText);
+  });
+
+  document.getElementById('ca-export-excel').addEventListener('click', () => {
+    if (!lastQueryResult || !lastQueryResult.rows || lastQueryResult.rows.length === 0) return;
+    const cols = lastQueryResult.columns || Object.keys(lastQueryResult.rows[0]);
+    const csv = [
+      cols.join(';'),
+      ...lastQueryResult.rows.map((r) => cols.map((c) => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(';')),
+    ].join('\n');
+    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `fiscototal-consulta-sql-${connector.id}.csv`;
+    a.click();
+  });
+
+  document.querySelectorAll('[data-sql-load]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const q = queries.find((x) => x.id === Number(b.dataset.sqlLoad));
+      if (q) document.getElementById('ca-sql-text').value = q.sql_text;
+    });
+  });
+
+  document.querySelectorAll('[data-sql-exec]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const q = queries.find((x) => x.id === Number(b.dataset.sqlExec));
+      if (q) {
+        document.getElementById('ca-sql-text').value = q.sql_text;
+        runSqlRemote(q.sql_text);
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-sql-del]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api(`/api/companies/${company.id}/connectors/${connector.id}/queries/${b.dataset.sqlDel}`, { method: 'DELETE' });
+      toast('SQL removido.', 'info');
+      await openConnectorAdminModal(company, connector);
     });
   });
 }

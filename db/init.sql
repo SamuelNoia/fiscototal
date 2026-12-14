@@ -343,11 +343,28 @@ CREATE TABLE IF NOT EXISTS company_connectors (
   hostname VARCHAR(120),
   local_ip VARCHAR(60),
   queue_pending INTEGER NOT NULL DEFAULT 0,
+  db_config JSONB NOT NULL DEFAULT '{}'::jsonb,
+  discovered_tables JSONB NOT NULL DEFAULT '[]'::jsonb,
   notes TEXT,
   created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS connector_saved_queries (
+  id SERIAL PRIMARY KEY,
+  company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  connector_id INTEGER NOT NULL REFERENCES company_connectors(id) ON DELETE CASCADE,
+  name VARCHAR(160) NOT NULL,
+  description TEXT,
+  sql_text TEXT NOT NULL,
+  created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE company_connectors ADD COLUMN IF NOT EXISTS db_config JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE company_connectors ADD COLUMN IF NOT EXISTS discovered_tables JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE TABLE IF NOT EXISTS connector_logs (
   id SERIAL PRIMARY KEY,

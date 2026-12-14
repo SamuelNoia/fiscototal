@@ -50,6 +50,8 @@ const {
   listCompanyConnectors,
   createCompanyConnector,
   updateCompanyConnector,
+  updateConnectorDbConfig,
+  buildRemoteConfigForAgent,
   regenerateConnectorToken,
   deleteCompanyConnector,
   authenticateConnector,
@@ -58,6 +60,11 @@ const {
   upsertErpProducts,
   getPendingCommands,
   ackCommand,
+  enqueueConnectorCommand,
+  getConnectorCommand,
+  listSavedQueries,
+  saveConnectorQuery,
+  deleteConnectorQuery,
 } = require('../services/connectorService');
 
 async function getUserCompanyIds(user) {
@@ -201,7 +208,12 @@ async function handleApi(req, res) {
           message: body.message,
           details: body.details,
         });
-        return sendJson(res, 200, { ok: true, connector: updated, company: { id: company.id, cnpj: company.cnpj, razao_social: company.razao_social } });
+        return sendJson(res, 200, {
+          ok: true,
+          connector: updated,
+          remote_config: buildRemoteConfigForAgent(connector),
+          company: { id: company.id, cnpj: company.cnpj, razao_social: company.razao_social },
+        });
       }
 
       if (pathname === '/api/connector/push-invoices' && method === 'POST') {
@@ -627,6 +639,91 @@ async function handleApi(req, res) {
       const result = await regenerateConnectorToken({ companyId, connectorId });
       await writeSystemAudit(user, 'CONNECTOR_TOKEN_REGENERATED', 'company', companyId, { connectorId });
       return sendJson(res, 200, result);
+    }
+
+    const connConfigMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors\/(\d+)\/config$/);
+    if (connConfigMatch && method === 'PUT') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(connConfigMatch[1]);
+      const connectorId = Number(connConfigMatch[2]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+      const updated = await updateConnectorDbConfig({
+        companyId,
+        connectorId,
+        erp_type: body.erp_type,
+        dbConfig: body,
+      });
+      await writeSystemAudit(user, 'CONNECTOR_DB_CONFIG_UPDATED', 'company', companyId, { connectorId });
+      return sendJson(res, 200, { connector: updated });
+    }
+
+    const connCmdsMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors\/(\d+)\/commands$/);
+    if (connCmdsMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(connCmdsMatch[1]);
+      const connectorId = Number(connCmdsMatch[2]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+      const cmd = await enqueueConnectorCommand({
+        companyId,
+        connectorId,
+        commandType: body.command_type,
+        payload: body.payload || {},
+        actor: user,
+      });
+      return sendJson(res, 201, { command: cmd });
+    }
+
+    const connCmdDetailMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors\/(\d+)\/commands\/(\d+)$/);
+    if (connCmdDetailMatch && method === 'GET') {
+      const companyId = Number(connCmdDetailMatch[1]);
+      const commandId = Number(connCmdDetailMatch[3]);
+      await resolveScopedCompanyIds(user, companyId);
+      const cmd = await getConnectorCommand({ companyId, commandId });
+      if (!cmd) return sendJson(res, 404, { error: 'Comando não encontrado.' });
+      return sendJson(res, 200, { command: cmd });
+    }
+
+    const connQueriesMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors\/(\d+)\/queries$/);
+    if (connQueriesMatch && method === 'GET') {
+      const companyId = Number(connQueriesMatch[1]);
+      const connectorId = Number(connQueriesMatch[2]);
+      await resolveScopedCompanyIds(user, companyId);
+      const queries = await listSavedQueries({ companyId, connectorId });
+      return sendJson(res, 200, { queries });
+    }
+
+    if (connQueriesMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(connQueriesMatch[1]);
+      const connectorId = Number(connQueriesMatch[2]);
+      await resolveScopedCompanyIds(user, companyId);
+      const body = await readJson(req);
+      if (!body.name || !body.sql_text) {
+        return sendJson(res, 400, { error: 'Informe nome e SQL da consulta.' });
+      }
+      const saved = await saveConnectorQuery({
+        companyId,
+        connectorId,
+        id: body.id || null,
+        name: body.name,
+        description: body.description,
+        sql_text: body.sql_text,
+        actor: user,
+      });
+      return sendJson(res, 201, { query: saved });
+    }
+
+    const connQueryDelMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors\/(\d+)\/queries\/(\d+)$/);
+    if (connQueryDelMatch && method === 'DELETE') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(connQueryDelMatch[1]);
+      const connectorId = Number(connQueryDelMatch[2]);
+      const queryId = Number(connQueryDelMatch[3]);
+      await resolveScopedCompanyIds(user, companyId);
+      await deleteConnectorQuery({ companyId, connectorId, queryId });
+      return sendJson(res, 200, { ok: true });
     }
 
     const certMatch = pathname.match(/^\/api\/companies\/(\d+)\/certificate$/);
