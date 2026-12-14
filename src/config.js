@@ -23,6 +23,8 @@ const config = {
   certKey: deriveKey(process.env.CERT_ENCRYPTION_KEY, 'fiscototal_32byte_aes_key_prod_26'),
   sessionTtlSeconds: Number(process.env.SESSION_TTL_SECONDS || 60 * 60 * 12),
   sefazAutoSyncMinutes: Number(process.env.SEFAZ_AUTO_SYNC_MINUTES ?? 120),
+  ollamaUrl: process.env.OLLAMA_URL || 'http://ollama:11434',
+  ollamaModel: process.env.OLLAMA_MODEL || 'qwen2.5:3b',
 };
 
 module.exports = config;

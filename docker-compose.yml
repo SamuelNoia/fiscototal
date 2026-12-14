@@ -43,11 +43,27 @@ services:
       SESSION_SECRET: ${SESSION_SECRET:-fiscototal_dev_session_secret_change_in_prod_2026}
       CERT_ENCRYPTION_KEY: ${CERT_ENCRYPTION_KEY:-fiscototal_32byte_aes_key_prod_26}
       SEFAZ_AUTO_SYNC_MINUTES: ${SEFAZ_AUTO_SYNC_MINUTES:-120}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:3b}
     ports:
       - "${PORT:-3303}:3303"
 
+  ollama:
+    image: ollama/ollama:latest
+    container_name: fiscototal-ollama
+    restart: unless-stopped
+    networks:
+      - fiscototal_net
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_KEEP_ALIVE: 10m
+      OLLAMA_NUM_THREAD: ${OLLAMA_NUM_THREAD:-4}
+    volumes:
+      - fiscototal_ollama:/root/.ollama
+
 volumes:
   fiscototal_pgdata:
+  fiscototal_ollama:
 
 networks:
   fiscototal_net:

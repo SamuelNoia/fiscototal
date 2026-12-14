@@ -425,3 +425,14 @@ test('Local agent offline queue persists, deduplicates, retries failures, and cl
   if (store.db) store.db.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('AI assistant SQL guard enforces read-only SELECT and company_id parameter', () => {
+  const { validateSafeSelectSql } = require('../src/services/aiAssistantService');
+
+  const ok = validateSafeSelectSql('```sql\nSELECT nfe_number, total_value FROM invoices WHERE company_id = ANY($1::int[]) LIMIT 10;\n```');
+  assert.equal(ok.startsWith('SELECT nfe_number'), true);
+
+  assert.throws(() => validateSafeSelectSql('DELETE FROM invoices WHERE company_id = ANY($1::int[])'), /SELECT ou WITH|bloqueado/);
+  assert.throws(() => validateSafeSelectSql('SELECT * FROM invoices; DROP TABLE users'), /Múltiplas instruções/);
+  assert.throws(() => validateSafeSelectSql('SELECT * FROM invoices'), /empresas autorizadas/);
+});

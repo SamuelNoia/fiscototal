@@ -66,6 +66,11 @@ const {
   saveConnectorQuery,
   deleteConnectorQuery,
 } = require('../services/connectorService');
+const {
+  getOllamaStatus,
+  pullOllamaModel,
+  askAccountingAssistant,
+} = require('../services/aiAssistantService');
 
 async function getUserCompanyIds(user) {
   if (user.role === 'admin') {
@@ -1759,6 +1764,34 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       });
       await writeSystemAudit(user, 'KNOWLEDGE_APPLIED', 'knowledge', knowledgeApplyMatch[1], result);
       return sendJson(res, 200, result);
+    }
+
+    // ==================== OFFLINE AI ACCOUNTING ASSISTANT (OLLAMA + POSTGRES) ====================
+    if (pathname === '/api/ai/status' && method === 'GET') {
+      requireRole(user, ['admin', 'accountant']);
+      const status = await getOllamaStatus();
+      return sendJson(res, 200, status);
+    }
+
+    if (pathname === '/api/ai/pull-model' && method === 'POST') {
+      requireRole(user, ['admin']);
+      const body = await readJson(req);
+      const model = body.model || undefined;
+      const result = await pullOllamaModel(model);
+      await writeSystemAudit(user, 'OLLAMA_MODEL_PULLED', 'ai', model || 'default', {});
+      return sendJson(res, 200, { ok: true, result });
+    }
+
+    if (pathname === '/api/ai/chat' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req);
+      const question = String(body.question || '').trim();
+      if (!question) {
+        return sendJson(res, 400, { error: 'Digite uma pergunta para o assistente contábil.' });
+      }
+      const companyIds = await resolveScopedCompanyIds(user, body.company_id || 'all');
+      const reply = await askAccountingAssistant({ question, companyIds });
+      return sendJson(res, 200, reply);
     }
 
     // ==================== ADMIN AUDIT, BACKUP & MANUALS ====================

@@ -186,6 +186,7 @@ function getNavItems() {
   if (role === 'accountant' || role === 'admin') {
     items.push({ id: 'rules', label: 'Regras de Negócio' });
     items.push({ id: 'knowledge', label: 'Base Legal & Normas' });
+    items.push({ id: 'ai_chat', label: 'Chat IA Contábil' });
     items.push({ id: 'companies', label: 'Empresas & SEFAZ' });
     items.push({ id: 'users', label: 'Usuários & CNPJs' });
   }
@@ -249,6 +250,7 @@ async function navigate(tab) {
     else if (tab === 'import_xml') await renderImportXmlView();
     else if (tab === 'rules') await renderRulesView();
     else if (tab === 'knowledge') await renderKnowledgeView();
+    else if (tab === 'ai_chat') await renderAiChatView();
     else if (tab === 'companies') await renderCompaniesView();
     else if (tab === 'users') await renderUsersView();
     else if (tab === 'reports') await renderReportsView();
@@ -4881,6 +4883,169 @@ async function openKnowledgeSourceModal(sourceId) {
       await renderKnowledgeView();
     } catch (err) {
       toast(err.message, 'error');
+    }
+  });
+}
+
+// ==================== OFFLINE AI ACCOUNTING CHAT ====================
+async function renderAiChatView() {
+  setHeader(
+    'Chat IA Contábil (Offline / Isolado na VPS)',
+    'Consulte produtos, vendas, compras por NCM, comparativos e saldos tributários com dados reais do PostgreSQL e exporte para Excel'
+  );
+
+  if (!Array.isArray(state.aiChatHistory)) state.aiChatHistory = [];
+  const status = await api('/api/ai/status');
+  const isAdmin = state.user.role === 'admin';
+
+  const statusBadge = status.online
+    ? status.modelInstalled
+      ? `<span class="badge badge-pronta_entrada">Ollama Offline Ativo (${esc(status.model)})</span>`
+      : `<span class="badge badge-em_analise">Ollama Conectado — Modelo "${esc(status.model)}" ainda não baixado</span>`
+    : `<span class="badge badge-neutral">Modo Analítico Local (Ollama não detectado)</span>`;
+
+  const main = document.getElementById('main-content');
+  main.innerHTML = `
+    <div class="card stack-md">
+      <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:10px">
+        <div class="row-gap">
+          ${statusBadge}
+          <span class="muted-sm">Rede interna isolada da internet • Leitura segura no PostgreSQL</span>
+        </div>
+        ${
+          status.online && !status.modelInstalled && isAdmin
+            ? `<button id="ai-pull-btn" class="btn btn-warning btn-sm">Baixar Modelo ${esc(status.model)} (1ª vez)</button>`
+            : ''
+        }
+      </div>
+
+      <div class="row-gap" style="flex-wrap:wrap;gap:8px">
+        <button class="btn btn-outline btn-sm" data-ai-prompt="Comparativo de compras e vendas por NCM">Comparativo por NCM</button>
+        <button class="btn btn-outline btn-sm" data-ai-prompt="Quais os produtos mais vendidos vs comprados?">Produtos Vendidos x Comprados</button>
+        <button class="btn btn-outline btn-sm" data-ai-prompt="Mostre os saldos tributários de ICMS, ST, PIS/COFINS, IBS e CBS">Saldos Tributários</button>
+        <button class="btn btn-outline btn-sm" data-ai-prompt="Liste os itens de compra e venda sem ICMS-ST">Itens sem ICMS-ST</button>
+      </div>
+
+      <div id="ai-chat-feed" class="stack-md" style="max-height:460px;overflow:auto;padding:8px;border:1px solid var(--border);border-radius:8px;background:#f8fafc">
+        ${
+          state.aiChatHistory.length === 0
+            ? '<p class="muted-sm" style="margin:8px">Faça uma pergunta abaixo (ex.: <em>"Qual o total de compra e venda do NCM 7214?"</em> ou <em>"Vendas do produto \'VERGALHAO\'"</em>).</p>'
+            : state.aiChatHistory
+                .map(
+                  (msg, idx) => `
+              <div style="padding:12px;border-radius:8px;background:${msg.role === 'user' ? '#eff6ff' : '#ffffff'};border:1px solid var(--border)">
+                <div class="row-gap" style="justify-content:space-between;margin-bottom:6px">
+                  <strong>${msg.role === 'user' ? 'Contador' : 'Assistente FiscoTotal (' + esc(msg.engine || 'local') + ')'}</strong>
+                  ${
+                    msg.rows && msg.rows.length > 0
+                      ? `<button class="btn btn-success btn-sm" data-ai-csv="${idx}">Exportar Excel (.csv)</button>`
+                      : ''
+                  }
+                </div>
+                <div style="white-space:pre-wrap;font-size:13.5px">${esc(msg.text)}</div>
+                ${
+                  msg.sql
+                    ? `<details style="margin-top:8px"><summary class="muted-sm" style="cursor:pointer">Ver SQL executado</summary><pre class="mono" style="font-size:11px;background:#0f172a;color:#e2e8f0;padding:8px;border-radius:6px;overflow:auto">${esc(msg.sql)}</pre></details>`
+                    : ''
+                }
+                ${
+                  msg.rows && msg.rows.length > 0
+                    ? `<div class="table-wrap" style="margin-top:10px;max-height:240px;overflow:auto">
+                        <table>
+                          <thead><tr>${msg.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+                          <tbody>
+                            ${msg.rows.slice(0, 100).map((r) => `<tr>${msg.columns.map((c) => `<td class="mono">${esc(r[c] ?? '')}</td>`).join('')}</tr>`).join('')}
+                          </tbody>
+                        </table>
+                      </div>`
+                    : ''
+                }
+              </div>
+            `
+                )
+                .join('')
+        }
+      </div>
+
+      <form id="ai-chat-form" class="row-gap" style="gap:10px">
+        <input id="ai-chat-input" style="flex:1" required placeholder="Pergunte sobre compras, vendas, NCM, produtos, ST, IBS/CBS..." />
+        <button id="ai-chat-send" type="submit" class="btn btn-primary">Consultar IA</button>
+      </form>
+    </div>
+  `;
+
+  const pullBtn = document.getElementById('ai-pull-btn');
+  if (pullBtn) {
+    pullBtn.addEventListener('click', async () => {
+      pullBtn.disabled = true;
+      pullBtn.textContent = 'Baixando modelo (pode levar alguns minutos)...';
+      try {
+        await api('/api/ai/pull-model', { method: 'POST', body: '{}' });
+        toast('Modelo Ollama baixado e pronto para uso offline!', 'success');
+        await renderAiChatView();
+      } catch (err) {
+        toast(err.message, 'error');
+        pullBtn.disabled = false;
+        pullBtn.textContent = `Baixar Modelo ${status.model}`;
+      }
+    });
+  }
+
+  main.querySelectorAll('[data-ai-prompt]').forEach((b) => {
+    b.addEventListener('click', () => {
+      document.getElementById('ai-chat-input').value = b.dataset.aiPrompt;
+      document.getElementById('ai-chat-form').requestSubmit();
+    });
+  });
+
+  main.querySelectorAll('[data-ai-csv]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const msg = state.aiChatHistory[Number(b.dataset.aiCsv)];
+      if (!msg || !msg.rows || msg.rows.length === 0) return;
+      const cols = msg.columns || Object.keys(msg.rows[0]);
+      const csv = [
+        cols.join(';'),
+        ...msg.rows.map((r) => cols.map((c) => `"${String(r[c] ?? '').replace(/"/g, '""')}"`).join(';')),
+      ].join('\n');
+      const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `fiscototal-ia-relatorio.csv`;
+      a.click();
+    });
+  });
+
+  document.getElementById('ai-chat-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const inp = document.getElementById('ai-chat-input');
+    const sendBtn = document.getElementById('ai-chat-send');
+    const question = inp.value.trim();
+    if (!question) return;
+
+    state.aiChatHistory.push({ role: 'user', text: question });
+    sendBtn.disabled = true;
+    sendBtn.textContent = 'Analisando...';
+
+    try {
+      const res = await api('/api/ai/chat', {
+        method: 'POST',
+        body: JSON.stringify({ question, company_id: state.selectedCompanyId }),
+      });
+      state.aiChatHistory.push({
+        role: 'assistant',
+        text: res.answer,
+        sql: res.sql,
+        columns: res.columns || [],
+        rows: res.rows || [],
+        engine: res.engine,
+      });
+      await renderAiChatView();
+      const feed = document.getElementById('ai-chat-feed');
+      if (feed) feed.scrollTop = feed.scrollHeight;
+    } catch (err) {
+      toast(err.message, 'error');
+      sendBtn.disabled = false;
+      sendBtn.textContent = 'Consultar IA';
     }
   });
 }
