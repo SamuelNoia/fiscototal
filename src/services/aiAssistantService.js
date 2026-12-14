@@ -2,6 +2,7 @@
 
 const config = require('../config');
 const { query } = require('../db/pool');
+const { enqueueConnectorCommand, getConnectorCommand } = require('./connectorService');
 
 const FORBIDDEN_SQL_RE = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|CREATE|COPY|EXECUTE|CALL|DO|PG_SLEEP|PG_READ_FILE|PG_LS_DIR|SET|VACUUM|ANALYZE)\b/i;
 
@@ -314,6 +315,73 @@ Pergunta: ${question}`;
   return validateSafeSelectSql(raw);
 }
 
+async function getOnlineConnectorsContext(companyIds) {
+  const connRes = await query(
+    `SELECT cc.id, cc.company_id, cc.name, cc.erp_type, cc.discovered_tables,
+            (cc.active = TRUE AND cc.last_heartbeat_at >= NOW() - INTERVAL '60 seconds') AS is_online,
+            c.razao_social
+     FROM company_connectors cc
+     JOIN companies c ON c.id = cc.company_id
+     WHERE cc.company_id = ANY($1::int[]) AND cc.active = TRUE
+     ORDER BY is_online DESC, cc.id ASC`,
+    [companyIds]
+  );
+  const qRes = await query(
+    `SELECT id, company_id, connector_id, name, description, sql_text
+     FROM connector_saved_queries
+     WHERE company_id = ANY($1::int[])
+     ORDER BY id DESC`,
+    [companyIds]
+  );
+  return {
+    connectors: connRes.rows,
+    savedQueries: qRes.rows,
+  };
+}
+
+async function executeSqlOnAgentAndWait({ companyId, connectorId, sqlText, timeoutMs = 22000 }) {
+  const sql = stripSqlFences(sqlText);
+  if (!/^(SELECT|WITH|SHOW)\b/i.test(sql) || FORBIDDEN_SQL_RE.test(sql) || sql.includes(';')) {
+    throw new Error('SQL gerado para o agente não é uma consulta SELECT segura.');
+  }
+  const cmd = await enqueueConnectorCommand({
+    companyId,
+    connectorId,
+    commandType: 'run_sql',
+    payload: { sql_text: sql },
+    actor: null,
+  });
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1200));
+    const current = await getConnectorCommand({ companyId, commandId: cmd.id });
+    if (!current) break;
+    if (current.status === 'done') {
+      return { sql, result: current.result || {} };
+    }
+    if (current.status === 'error') {
+      throw new Error((current.result && current.result.error) || 'Erro ao executar SQL no agente.');
+    }
+  }
+  throw new Error('Tempo limite aguardando resposta do agente local.');
+}
+
+async function generateAgentSqlWithOllama(question, connector) {
+  const tables = Array.isArray(connector.discovered_tables) ? connector.discovered_tables : [];
+  const dialect = connector.erp_type === 'eptus_mysql' ? 'MySQL (use LIMIT 50)' : 'Firebird SQL (use SELECT FIRST 50 ..., NÃO use LIMIT)';
+  const prompt = `Você é um especialista em ${dialect}.
+Gere APENAS uma consulta SQL SELECT somente leitura para responder à pergunta abaixo usando as tabelas descobertas no ERP do cliente (${connector.razao_social}).
+Tabelas disponíveis no banco do cliente: ${tables.slice(0, 120).join(', ')}
+
+Regras:
+1. Use sintaxe ${dialect}.
+2. Retorne SOMENTE o SQL dentro de \`\`\`sql ... \`\`\`.
+
+Pergunta: ${question}`;
+  const raw = await callOllamaGenerate(prompt);
+  return stripSqlFences(raw);
+}
+
 async function askAccountingAssistant({ question, companyIds }) {
   if (!companyIds || companyIds.length === 0) {
     return {
@@ -326,51 +394,110 @@ async function askAccountingAssistant({ question, companyIds }) {
   }
 
   const ollama = await getOllamaStatus();
-  let det = await runDeterministicQuery(question, companyIds);
+  const forceAgent = /\b(no erp|no eco|no agente|no firebird|no mysql|banco do cliente|banco local)\b/i.test(question);
+
+  let det = forceAgent ? { matched: false } : await runDeterministicQuery(question, companyIds);
   let sqlUsed = det.matched ? det.sql : null;
   let rows = det.matched ? det.rows : [];
   let title = det.matched ? det.title : 'Consulta Contábil';
+  let sourceLabel = 'PostgreSQL FiscoTotal';
 
-  if (!det.matched) {
-    if (ollama.online && ollama.modelInstalled) {
-      try {
-        sqlUsed = await generateSqlWithOllama(question);
-        const r = await query(sqlUsed, [companyIds]);
-        rows = r.rows;
-      } catch (err) {
+  if (!det.matched && !forceAgent && ollama.online && ollama.modelInstalled) {
+    try {
+      sqlUsed = await generateSqlWithOllama(question);
+      const r = await query(sqlUsed, [companyIds]);
+      rows = r.rows;
+    } catch {
+      rows = [];
+    }
+  }
+
+  // Fallback / Direct query to Online ERP Agent if PostgreSQL has 0 rows or user asked for ERP directly
+  if (rows.length === 0) {
+    const ctx = await getOnlineConnectorsContext(companyIds);
+    const onlineConn = ctx.connectors.find((c) => c.is_online);
+
+    if (onlineConn) {
+      // 1. Check matching saved predefined query first
+      const qLower = question.toLowerCase();
+      const matchedSaved = ctx.savedQueries.find(
+        (sq) =>
+          sq.connector_id === onlineConn.id &&
+          (qLower.includes(sq.name.toLowerCase()) ||
+            sq.name
+              .toLowerCase()
+              .split(/\s+/)
+              .some((w) => w.length >= 4 && qLower.includes(w)))
+      );
+
+      let agentSql = matchedSaved ? matchedSaved.sql_text : null;
+      if (!agentSql && ollama.online && ollama.modelInstalled && Array.isArray(onlineConn.discovered_tables) && onlineConn.discovered_tables.length > 0) {
+        try {
+          agentSql = await generateAgentSqlWithOllama(question, onlineConn);
+        } catch {
+          agentSql = null;
+        }
+      }
+
+      if (agentSql) {
+        try {
+          const agentExec = await executeSqlOnAgentAndWait({
+            companyId: onlineConn.company_id,
+            connectorId: onlineConn.id,
+            sqlText: agentSql,
+          });
+          sqlUsed = agentExec.sql;
+          rows = Array.isArray(agentExec.result.rows) ? agentExec.result.rows : [];
+          sourceLabel = `Agente Local (${onlineConn.name} - ${onlineConn.erp_type})`;
+          title = `Consulta direta no ERP (${onlineConn.razao_social})`;
+        } catch (agentErr) {
+          return {
+            answer: `Tentei consultar diretamente o agente online "${onlineConn.name}", mas houve erro: ${agentErr.message}`,
+            sql: agentSql,
+            columns: [],
+            rows: [],
+            engine: ollama.online && ollama.modelInstalled ? 'ollama' : 'local_analytical',
+            model: ollama.model,
+          };
+        }
+      } else {
+        const statsRes = await query(
+          `SELECT
+             (SELECT COUNT(*)::int FROM invoices WHERE company_id = ANY($1::int[])) AS total_nf,
+             (SELECT COUNT(*)::int FROM company_erp_products WHERE company_id = ANY($1::int[])) AS total_prod`,
+          [companyIds]
+        );
+        const st = statsRes.rows[0] || { total_nf: 0, total_prod: 0 };
+        const hasTables = Array.isArray(onlineConn.discovered_tables) && onlineConn.discovered_tables.length > 0;
         return {
-          answer: `Não consegui executar a consulta automática para essa pergunta (${err.message}). Tente perguntar citando um NCM, "saldos", "produtos" ou "sem ST".`,
+          answer:
+            `Não foram encontrados registros no PostgreSQL do FiscoTotal (NF-es: ${st.total_nf}, Produtos ERP: ${st.total_prod}).\n` +
+            `Seu agente "${onlineConn.name}" está **Online**, ` +
+            (hasTables
+              ? `com ${onlineConn.discovered_tables.length} tabela(s) descoberta(s), mas não foi possível gerar uma consulta automática para essa pergunta. Dica: salve um SQL Predefinido em **Conectores / Logs → Banco & SQLs** (ex.: "Vendas") para a IA poder executá-lo direto no banco do cliente.`
+              : `porém ainda não possui tabelas descobertas. Acesse **Empresas & SEFAZ → Conectores / Logs → Banco & SQLs** e clique em **Testar Banco & Listar Tabelas no Agente** (e configure a Pasta de XMLs ou Query de Produtos).`),
           sql: sqlUsed,
           columns: [],
           rows: [],
-          engine: 'ollama',
+          engine: ollama.online && ollama.modelInstalled ? 'ollama' : 'local_analytical',
           model: ollama.model,
         };
       }
-    } else {
-      return {
-        answer:
-          'No modo analítico local (sem modelo Ollama baixado), posso responder perguntas sobre **NCM específico** (ex.: "comparativo compra e venda NCM 22021000"), **Produtos**, **Saldos Tributários** ou **Notas sem ST**. Para perguntas abertas com IA, baixe o modelo offline clicando em "Baixar Modelo Ollama" acima.',
-        sql: null,
-        columns: [],
-        rows: [],
-        engine: 'local_analytical',
-      };
     }
   }
 
   const columns = rows.length > 0 ? Object.keys(rows[0]) : [];
-  let answer = `${title}: encontrados ${rows.length} registro(s).`;
+  let answer = `${title} (${sourceLabel}): encontrados ${rows.length} registro(s).`;
 
   if (ollama.online && ollama.modelInstalled) {
     try {
       const sample = JSON.stringify(rows.slice(0, 30));
-      const analysisPrompt = `Você é um auditor fiscal/contábil brasileiro analisando dados reais do sistema FiscoTotal.
+      const analysisPrompt = `Você é um auditor fiscal/contábil brasileiro analisando dados reais do sistema FiscoTotal (${sourceLabel}).
 Pergunta do contador: "${question}"
-Dados exatos retornados do PostgreSQL (${rows.length} linhas):
+Dados exatos retornados (${rows.length} linhas):
 ${sample}
 
-Escreva um resumo objetivo em português destacando totais, comparativos de compras vs vendas, e eventuais pontos de atenção fiscal (ST, NCM, IBS/CBS). Não invente números que não estejam nos dados.`;
+Escreva um resumo objetivo em português destacando totais, comparativos e pontos de atenção fiscal (ST, NCM, IBS/CBS). Não invente números que não estejam nos dados.`;
       answer = await callOllamaGenerate(analysisPrompt);
       return { answer, sql: sqlUsed, columns, rows, engine: 'ollama', model: ollama.model };
     } catch {
