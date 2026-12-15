@@ -227,7 +227,9 @@ async function runDeterministicQuery(question, companyIds) {
     const normTerm = term
       .toLowerCase()
       .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '');
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/oes$/i, 'ao')
+      .replace(/s$/i, '');
 
     if (term) {
       const sql = `
@@ -342,7 +344,8 @@ async function searchCachedSnapshots(question, companyIds) {
   const keywords = qNorm
     .replace(/[?!.,;:'"]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !stopWords.has(w));
+    .filter((w) => w.length >= 3 && !stopWords.has(w))
+    .map((w) => (w.length >= 5 ? w.replace(/oes$/i, 'ao').replace(/s$/i, '') : w));
 
   // First try matching rows by keywords across all synced snapshots
   for (const snap of snapRes.rows) {
@@ -511,7 +514,7 @@ async function askAccountingAssistant({ question, companyIds }) {
       );
 
       let agentSql = matchedSaved ? matchedSaved.sql_text : null;
-      if (!agentSql && ollama.online && ollama.modelInstalled && Array.isArray(onlineConn.discovered_tables) && onlineConn.discovered_tables.length > 0) {
+      if (!agentSql && forceAgent && ollama.online && ollama.modelInstalled && Array.isArray(onlineConn.discovered_tables) && onlineConn.discovered_tables.length > 0) {
         try {
           agentSql = await generateAgentSqlWithOllama(question, onlineConn);
         } catch {
@@ -541,21 +544,27 @@ async function askAccountingAssistant({ question, companyIds }) {
           };
         }
       } else {
-        const statsRes = await query(
-          `SELECT
-             (SELECT COUNT(*)::int FROM invoices WHERE company_id = ANY($1::int[])) AS total_nf,
-             (SELECT COUNT(*)::int FROM company_erp_products WHERE company_id = ANY($1::int[])) AS total_prod`,
-          [companyIds]
-        );
+        const [statsRes, snapStatsRes] = await Promise.all([
+          query(
+            `SELECT
+               (SELECT COUNT(*)::int FROM invoices WHERE company_id = ANY($1::int[])) AS total_nf,
+               (SELECT COUNT(*)::int FROM company_erp_products WHERE company_id = ANY($1::int[])) AS total_prod`,
+            [companyIds]
+          ),
+          query(
+            `SELECT dataset_name, row_count, collected_at FROM connector_query_snapshots WHERE company_id = ANY($1::int[]) ORDER BY collected_at DESC`,
+            [companyIds]
+          ),
+        ]);
         const st = statsRes.rows[0] || { total_nf: 0, total_prod: 0 };
-        const hasTables = Array.isArray(onlineConn.discovered_tables) && onlineConn.discovered_tables.length > 0;
+        const snaps = snapStatsRes.rows || [];
+        const snapInfo = snaps.length > 0
+          ? `Snapshots sincronizados: ${snaps.map((s) => `${s.dataset_name} (${s.row_count} linhas)`).join(', ')}.`
+          : 'Nenhum snapshot SQL sincronizado ainda.';
         return {
           answer:
-            `Não foram encontrados registros no PostgreSQL do FiscoTotal (NF-es: ${st.total_nf}, Produtos ERP: ${st.total_prod}).\n` +
-            `Seu agente "${onlineConn.name}" está **Online**, ` +
-            (hasTables
-              ? `com ${onlineConn.discovered_tables.length} tabela(s) descoberta(s), mas não foi possível gerar uma consulta automática para essa pergunta. Dica: salve um SQL Predefinido em **Conectores / Logs → Banco & SQLs** (ex.: "Vendas") para a IA poder executá-lo direto no banco do cliente.`
-              : `porém ainda não possui tabelas descobertas. Acesse **Empresas & SEFAZ → Conectores / Logs → Banco & SQLs** e clique em **Testar Banco & Listar Tabelas no Agente** (e configure a Pasta de XMLs ou Query de Produtos).`),
+            `Não foram encontrados registros para "${question}" no FiscoTotal (NF-es: ${st.total_nf}, Produtos ERP: ${st.total_prod}). ${snapInfo}\n` +
+            `Para que a IA consulte seus produtos/vendas com precisão, cadastre um SQL em **Empresas & SEFAZ → Conectores / Logs → Banco & SQLs** (com sincronização automática, ex.: 15 min) e clique em **Sincronizar Agora**.`,
           sql: sqlUsed,
           columns: [],
           rows: [],
