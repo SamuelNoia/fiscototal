@@ -315,6 +315,75 @@ Pergunta: ${question}`;
   return validateSafeSelectSql(raw);
 }
 
+async function searchCachedSnapshots(question, companyIds) {
+  const snapRes = await query(
+    `SELECT dataset_name, columns, rows, row_count, collected_at
+     FROM connector_query_snapshots
+     WHERE company_id = ANY($1::int[])
+     ORDER BY collected_at DESC`,
+    [companyIds]
+  );
+  if (snapRes.rows.length === 0) return { matched: false };
+
+  const normalizeStr = (s) =>
+    String(s || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+  const qNorm = normalizeStr(question);
+  const stopWords = new Set([
+    'quais', 'qual', 'que', 'sao', 'produto', 'produtos', 'item', 'itens',
+    'venda', 'vendas', 'vendido', 'vendidos', 'compra', 'compras', 'comprado',
+    'comprados', 'com', 'sem', 'por', 'para', 'dos', 'das', 'nos', 'nas',
+    'mais', 'menos', 'mostre', 'liste', 'listar', 'buscar', 'todos', 'todas',
+    'tem', 'nesse', 'neste', 'mes', 'empresa', 'dados', 'tabela', 'comparativo',
+  ]);
+  const keywords = qNorm
+    .replace(/[?!.,;:'"]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !stopWords.has(w));
+
+  // First try matching rows by keywords across all synced snapshots
+  for (const snap of snapRes.rows) {
+    const snapRows = Array.isArray(snap.rows) ? snap.rows : [];
+    if (snapRows.length === 0) continue;
+
+    if (keywords.length > 0) {
+      const filtered = snapRows.filter((row) => {
+        const rowText = normalizeStr(Object.values(row).join(' '));
+        return keywords.some((kw) => rowText.includes(kw));
+      });
+      if (filtered.length > 0) {
+        return {
+          matched: true,
+          title: `Dados de "${snap.dataset_name}" (coletado em ${new Date(snap.collected_at).toLocaleString('pt-BR')})`,
+          sql: `-- Snapshot sincronizado no FiscoTotal: ${snap.dataset_name} (${snap.row_count} linhas totais)`,
+          rows: filtered.slice(0, 100),
+          sourceLabel: `Snapshot SQL (${snap.dataset_name})`,
+        };
+      }
+    }
+  }
+
+  // Next, if question mentions the dataset name directly (e.g. "vendas" or "produtos")
+  for (const snap of snapRes.rows) {
+    const dsNorm = normalizeStr(snap.dataset_name);
+    if (dsNorm && (qNorm.includes(dsNorm) || dsNorm.split(/\s+/).some((w) => w.length >= 4 && qNorm.includes(w)))) {
+      const snapRows = Array.isArray(snap.rows) ? snap.rows : [];
+      return {
+        matched: true,
+        title: `Dataset "${snap.dataset_name}" (coletado em ${new Date(snap.collected_at).toLocaleString('pt-BR')})`,
+        sql: `-- Snapshot sincronizado no FiscoTotal: ${snap.dataset_name} (${snap.row_count} linhas totais)`,
+        rows: snapRows.slice(0, 100),
+        sourceLabel: `Snapshot SQL (${snap.dataset_name})`,
+      };
+    }
+  }
+
+  return { matched: false };
+}
+
 async function getOnlineConnectorsContext(companyIds) {
   const connRes = await query(
     `SELECT cc.id, cc.company_id, cc.name, cc.erp_type, cc.discovered_tables,
@@ -412,7 +481,18 @@ async function askAccountingAssistant({ question, companyIds }) {
     }
   }
 
-  // Fallback / Direct query to Online ERP Agent if PostgreSQL has 0 rows or user asked for ERP directly
+  // 1. Check cached SQL snapshots stored in FiscoTotal PostgreSQL (works even if agent is offline!)
+  if (rows.length === 0) {
+    const snapHit = await searchCachedSnapshots(question, companyIds);
+    if (snapHit.matched) {
+      sqlUsed = snapHit.sql;
+      rows = snapHit.rows;
+      title = snapHit.title;
+      sourceLabel = snapHit.sourceLabel;
+    }
+  }
+
+  // 2. Fallback / Direct query to Online ERP Agent if still 0 rows or user asked for ERP directly
   if (rows.length === 0) {
     const ctx = await getOnlineConnectorsContext(companyIds);
     const onlineConn = ctx.connectors.find((c) => c.is_online);

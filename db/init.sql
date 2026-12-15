@@ -358,13 +358,34 @@ CREATE TABLE IF NOT EXISTS connector_saved_queries (
   name VARCHAR(160) NOT NULL,
   description TEXT,
   sql_text TEXT NOT NULL,
+  sync_interval_minutes INTEGER NOT NULL DEFAULT 0,
+  last_synced_at TIMESTAMPTZ,
+  last_row_count INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
   created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS connector_query_snapshots (
+  id SERIAL PRIMARY KEY,
+  query_id INTEGER NOT NULL UNIQUE REFERENCES connector_saved_queries(id) ON DELETE CASCADE,
+  company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  connector_id INTEGER NOT NULL REFERENCES company_connectors(id) ON DELETE CASCADE,
+  dataset_name VARCHAR(160) NOT NULL,
+  columns JSONB NOT NULL DEFAULT '[]'::jsonb,
+  rows JSONB NOT NULL DEFAULT '[]'::jsonb,
+  row_count INTEGER NOT NULL DEFAULT 0,
+  collected_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 ALTER TABLE company_connectors ADD COLUMN IF NOT EXISTS db_config JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE company_connectors ADD COLUMN IF NOT EXISTS discovered_tables JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS sync_interval_minutes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;
+ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS last_row_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS last_error TEXT;
+CREATE INDEX IF NOT EXISTS idx_cqs_company ON connector_query_snapshots(company_id);
 
 CREATE TABLE IF NOT EXISTS connector_logs (
   id SERIAL PRIMARY KEY,

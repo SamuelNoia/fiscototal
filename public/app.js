@@ -2767,14 +2767,25 @@ async function openConnectorAdminModal(company, connector) {
           <button type="button" id="ca-export-excel" class="btn btn-success btn-sm" disabled>Exportar Resultado para Excel (.csv)</button>
         </div>
 
-        <form id="ca-save-sql-form" class="grid-3" style="gap:8px;align-items:end">
+        <form id="ca-save-sql-form" class="grid-4" style="gap:8px;align-items:end">
           <div class="field">
-            <label>Nome do SQL Predefinido</label>
-            <input id="ca-sql-name" required placeholder="Ex.: Produtos sem NCM" />
+            <label>Nome do SQL / Dataset</label>
+            <input id="ca-sql-name" required placeholder="Ex.: Produtos / Vendas" />
+          </div>
+          <div class="field">
+            <label>Sincronização Automática</label>
+            <select id="ca-sql-interval">
+              <option value="0">Manual (só sob demanda)</option>
+              <option value="5">A cada 5 minutos</option>
+              <option value="15" selected>A cada 15 minutos</option>
+              <option value="60">A cada 1 hora</option>
+              <option value="360">A cada 6 horas</option>
+              <option value="1440">Diária (24 horas)</option>
+            </select>
           </div>
           <div class="field">
             <label>Descrição (opcional)</label>
-            <input id="ca-sql-desc" placeholder="Auditoria cadastro" />
+            <input id="ca-sql-desc" placeholder="Coleta para IA" />
           </div>
           <button type="submit" class="btn btn-outline btn-sm">Salvar SQL na Lista</button>
         </form>
@@ -2788,23 +2799,34 @@ async function openConnectorAdminModal(company, connector) {
           <span id="ca-sql-status" class="muted-sm"></span>
         </div>
 
-        <div class="table-wrap" style="max-height:150px;overflow:auto">
+        <div class="table-wrap" style="max-height:170px;overflow:auto">
           <table>
-            <thead><tr><th>SQL Predefinido</th><th>Comando</th><th>Ações</th></tr></thead>
+            <thead><tr><th>Dataset / SQL</th><th>Sync Automático</th><th>Dados no FiscoTotal</th><th>Ações</th></tr></thead>
             <tbody>
               ${
                 queries.length === 0
-                  ? '<tr><td colspan="3" class="muted-sm">Nenhum SQL predefinido salvo ainda.</td></tr>'
+                  ? '<tr><td colspan="4" class="muted-sm">Nenhum SQL cadastrado ainda.</td></tr>'
                   : queries
                       .map(
                         (q) => `
                     <tr>
-                      <td><strong>${esc(q.name)}</strong><div class="muted-sm">${esc(q.description || '')}</div></td>
-                      <td class="mono muted-sm" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(q.sql_text)}</td>
+                      <td>
+                        <strong>${esc(q.name)}</strong>
+                        <div class="muted-sm">${esc(q.description || '')}</div>
+                      </td>
+                      <td>
+                        ${Number(q.sync_interval_minutes || 0) > 0 ? `<span class="badge badge-pronta_entrada">A cada ${q.sync_interval_minutes} min</span>` : '<span class="badge badge-neutral">Manual</span>'}
+                      </td>
+                      <td class="muted-sm">
+                        <strong>${q.snapshot_rows || 0}</strong> linha(s)
+                        ${q.collected_at ? `<div>${fmtDate(q.collected_at)}</div>` : ''}
+                        ${q.last_error ? `<div style="color:#dc2626">${esc(q.last_error)}</div>` : ''}
+                      </td>
                       <td>
                         <div class="row-gap">
-                          <button type="button" class="btn btn-outline btn-sm" data-sql-load="${q.id}">Carregar</button>
-                          <button type="button" class="btn btn-primary btn-sm" data-sql-exec="${q.id}">Executar</button>
+                          <button type="button" class="btn btn-outline btn-sm" data-sql-load="${q.id}">Editar</button>
+                          <button type="button" class="btn btn-success btn-sm" data-sql-snap="${q.id}">Ver Dados</button>
+                          <button type="button" class="btn btn-primary btn-sm" data-sql-exec="${q.id}">Sincronizar Agora</button>
                           <button type="button" class="btn btn-danger btn-sm" data-sql-del="${q.id}">Excluir</button>
                         </div>
                       </td>
@@ -2900,6 +2922,7 @@ async function openConnectorAdminModal(company, connector) {
         method: 'POST',
         body: JSON.stringify({
           name: document.getElementById('ca-sql-name').value,
+          sync_interval_minutes: Number(document.getElementById('ca-sql-interval').value || 0),
           description: document.getElementById('ca-sql-desc').value,
           sql_text: sqlText,
         }),
@@ -2911,7 +2934,7 @@ async function openConnectorAdminModal(company, connector) {
     }
   });
 
-  async function runSqlRemote(sqlText) {
+  async function runSqlRemote(sqlText, queryId = null) {
     const statusEl = document.getElementById('ca-sql-status');
     const resultEl = document.getElementById('ca-sql-result');
     const exportBtn = document.getElementById('ca-export-excel');
@@ -2921,7 +2944,7 @@ async function openConnectorAdminModal(company, connector) {
     try {
       const { command } = await api(`/api/companies/${company.id}/connectors/${connector.id}/commands`, {
         method: 'POST',
-        body: JSON.stringify({ command_type: 'run_sql', payload: { sql_text: sqlText } }),
+        body: JSON.stringify({ command_type: 'run_sql', payload: { sql_text: sqlText, query_id: queryId } }),
       });
       await pollCommand(command.id, statusEl, (errMsg, result) => {
         if (errMsg) {
@@ -2977,7 +3000,39 @@ async function openConnectorAdminModal(company, connector) {
   document.querySelectorAll('[data-sql-load]').forEach((b) => {
     b.addEventListener('click', () => {
       const q = queries.find((x) => x.id === Number(b.dataset.sqlLoad));
-      if (q) document.getElementById('ca-sql-text').value = q.sql_text;
+      if (q) {
+        document.getElementById('ca-sql-name').value = q.name;
+        document.getElementById('ca-sql-interval').value = String(q.sync_interval_minutes || 0);
+        document.getElementById('ca-sql-desc').value = q.description || '';
+        document.getElementById('ca-sql-text').value = q.sql_text;
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-sql-snap]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const statusEl = document.getElementById('ca-sql-status');
+      const resultEl = document.getElementById('ca-sql-result');
+      const exportBtn = document.getElementById('ca-export-excel');
+      const { snapshot } = await api(`/api/companies/${company.id}/connectors/${connector.id}/queries/${b.dataset.sqlSnap}/snapshot`);
+      if (!snapshot || !snapshot.rows || snapshot.rows.length === 0) {
+        statusEl.textContent = 'Ainda não há dados coletados para este SQL. Clique em "Sincronizar Agora".';
+        resultEl.innerHTML = '';
+        exportBtn.disabled = true;
+        return;
+      }
+      lastQueryResult = snapshot;
+      const cols = snapshot.columns || Object.keys(snapshot.rows[0]);
+      statusEl.textContent = `Snapshot salvo "${snapshot.dataset_name}": ${snapshot.row_count} linha(s) (coletado em ${fmtDate(snapshot.collected_at)}).`;
+      exportBtn.disabled = false;
+      resultEl.innerHTML = `
+        <table>
+          <thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+          <tbody>
+            ${snapshot.rows.slice(0, 200).map((r) => `<tr>${cols.map((c) => `<td class="mono">${esc(r[c] ?? '')}</td>`).join('')}</tr>`).join('')}
+          </tbody>
+        </table>
+      `;
     });
   });
 
@@ -2986,7 +3041,7 @@ async function openConnectorAdminModal(company, connector) {
       const q = queries.find((x) => x.id === Number(b.dataset.sqlExec));
       if (q) {
         document.getElementById('ca-sql-text').value = q.sql_text;
-        runSqlRemote(q.sql_text);
+        runSqlRemote(q.sql_text, q.id);
       }
     });
   });
@@ -3899,14 +3954,25 @@ async function openConnectorAdminModal(company, connector) {
           <button type="button" id="ca-export-excel" class="btn btn-success btn-sm" disabled>Exportar Resultado para Excel (.csv)</button>
         </div>
 
-        <form id="ca-save-sql-form" class="grid-3" style="gap:8px;align-items:end">
+        <form id="ca-save-sql-form" class="grid-4" style="gap:8px;align-items:end">
           <div class="field">
-            <label>Nome do SQL Predefinido</label>
-            <input id="ca-sql-name" required placeholder="Ex.: Produtos sem NCM" />
+            <label>Nome do SQL / Dataset</label>
+            <input id="ca-sql-name" required placeholder="Ex.: Produtos / Vendas" />
+          </div>
+          <div class="field">
+            <label>Sincronização Automática</label>
+            <select id="ca-sql-interval">
+              <option value="0">Manual (só sob demanda)</option>
+              <option value="5">A cada 5 minutos</option>
+              <option value="15" selected>A cada 15 minutos</option>
+              <option value="60">A cada 1 hora</option>
+              <option value="360">A cada 6 horas</option>
+              <option value="1440">Diária (24 horas)</option>
+            </select>
           </div>
           <div class="field">
             <label>Descrição (opcional)</label>
-            <input id="ca-sql-desc" placeholder="Auditoria cadastro" />
+            <input id="ca-sql-desc" placeholder="Coleta para IA" />
           </div>
           <button type="submit" class="btn btn-outline btn-sm">Salvar SQL na Lista</button>
         </form>
@@ -3920,23 +3986,34 @@ async function openConnectorAdminModal(company, connector) {
           <span id="ca-sql-status" class="muted-sm"></span>
         </div>
 
-        <div class="table-wrap" style="max-height:150px;overflow:auto">
+        <div class="table-wrap" style="max-height:170px;overflow:auto">
           <table>
-            <thead><tr><th>SQL Predefinido</th><th>Comando</th><th>Ações</th></tr></thead>
+            <thead><tr><th>Dataset / SQL</th><th>Sync Automático</th><th>Dados no FiscoTotal</th><th>Ações</th></tr></thead>
             <tbody>
               ${
                 queries.length === 0
-                  ? '<tr><td colspan="3" class="muted-sm">Nenhum SQL predefinido salvo ainda.</td></tr>'
+                  ? '<tr><td colspan="4" class="muted-sm">Nenhum SQL cadastrado ainda.</td></tr>'
                   : queries
                       .map(
                         (q) => `
                     <tr>
-                      <td><strong>${esc(q.name)}</strong><div class="muted-sm">${esc(q.description || '')}</div></td>
-                      <td class="mono muted-sm" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(q.sql_text)}</td>
+                      <td>
+                        <strong>${esc(q.name)}</strong>
+                        <div class="muted-sm">${esc(q.description || '')}</div>
+                      </td>
+                      <td>
+                        ${Number(q.sync_interval_minutes || 0) > 0 ? `<span class="badge badge-pronta_entrada">A cada ${q.sync_interval_minutes} min</span>` : '<span class="badge badge-neutral">Manual</span>'}
+                      </td>
+                      <td class="muted-sm">
+                        <strong>${q.snapshot_rows || 0}</strong> linha(s)
+                        ${q.collected_at ? `<div>${fmtDate(q.collected_at)}</div>` : ''}
+                        ${q.last_error ? `<div style="color:#dc2626">${esc(q.last_error)}</div>` : ''}
+                      </td>
                       <td>
                         <div class="row-gap">
-                          <button type="button" class="btn btn-outline btn-sm" data-sql-load="${q.id}">Carregar</button>
-                          <button type="button" class="btn btn-primary btn-sm" data-sql-exec="${q.id}">Executar</button>
+                          <button type="button" class="btn btn-outline btn-sm" data-sql-load="${q.id}">Editar</button>
+                          <button type="button" class="btn btn-success btn-sm" data-sql-snap="${q.id}">Ver Dados</button>
+                          <button type="button" class="btn btn-primary btn-sm" data-sql-exec="${q.id}">Sincronizar Agora</button>
                           <button type="button" class="btn btn-danger btn-sm" data-sql-del="${q.id}">Excluir</button>
                         </div>
                       </td>
@@ -4032,6 +4109,7 @@ async function openConnectorAdminModal(company, connector) {
         method: 'POST',
         body: JSON.stringify({
           name: document.getElementById('ca-sql-name').value,
+          sync_interval_minutes: Number(document.getElementById('ca-sql-interval').value || 0),
           description: document.getElementById('ca-sql-desc').value,
           sql_text: sqlText,
         }),
@@ -4043,7 +4121,7 @@ async function openConnectorAdminModal(company, connector) {
     }
   });
 
-  async function runSqlRemote(sqlText) {
+  async function runSqlRemote(sqlText, queryId = null) {
     const statusEl = document.getElementById('ca-sql-status');
     const resultEl = document.getElementById('ca-sql-result');
     const exportBtn = document.getElementById('ca-export-excel');
@@ -4053,7 +4131,7 @@ async function openConnectorAdminModal(company, connector) {
     try {
       const { command } = await api(`/api/companies/${company.id}/connectors/${connector.id}/commands`, {
         method: 'POST',
-        body: JSON.stringify({ command_type: 'run_sql', payload: { sql_text: sqlText } }),
+        body: JSON.stringify({ command_type: 'run_sql', payload: { sql_text: sqlText, query_id: queryId } }),
       });
       await pollCommand(command.id, statusEl, (errMsg, result) => {
         if (errMsg) {
@@ -4109,7 +4187,39 @@ async function openConnectorAdminModal(company, connector) {
   document.querySelectorAll('[data-sql-load]').forEach((b) => {
     b.addEventListener('click', () => {
       const q = queries.find((x) => x.id === Number(b.dataset.sqlLoad));
-      if (q) document.getElementById('ca-sql-text').value = q.sql_text;
+      if (q) {
+        document.getElementById('ca-sql-name').value = q.name;
+        document.getElementById('ca-sql-interval').value = String(q.sync_interval_minutes || 0);
+        document.getElementById('ca-sql-desc').value = q.description || '';
+        document.getElementById('ca-sql-text').value = q.sql_text;
+      }
+    });
+  });
+
+  document.querySelectorAll('[data-sql-snap]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const statusEl = document.getElementById('ca-sql-status');
+      const resultEl = document.getElementById('ca-sql-result');
+      const exportBtn = document.getElementById('ca-export-excel');
+      const { snapshot } = await api(`/api/companies/${company.id}/connectors/${connector.id}/queries/${b.dataset.sqlSnap}/snapshot`);
+      if (!snapshot || !snapshot.rows || snapshot.rows.length === 0) {
+        statusEl.textContent = 'Ainda não há dados coletados para este SQL. Clique em "Sincronizar Agora".';
+        resultEl.innerHTML = '';
+        exportBtn.disabled = true;
+        return;
+      }
+      lastQueryResult = snapshot;
+      const cols = snapshot.columns || Object.keys(snapshot.rows[0]);
+      statusEl.textContent = `Snapshot salvo "${snapshot.dataset_name}": ${snapshot.row_count} linha(s) (coletado em ${fmtDate(snapshot.collected_at)}).`;
+      exportBtn.disabled = false;
+      resultEl.innerHTML = `
+        <table>
+          <thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+          <tbody>
+            ${snapshot.rows.slice(0, 200).map((r) => `<tr>${cols.map((c) => `<td class="mono">${esc(r[c] ?? '')}</td>`).join('')}</tr>`).join('')}
+          </tbody>
+        </table>
+      `;
     });
   });
 
@@ -4118,7 +4228,7 @@ async function openConnectorAdminModal(company, connector) {
       const q = queries.find((x) => x.id === Number(b.dataset.sqlExec));
       if (q) {
         document.getElementById('ca-sql-text').value = q.sql_text;
-        runSqlRemote(q.sql_text);
+        runSqlRemote(q.sql_text, q.id);
       }
     });
   });

@@ -263,9 +263,9 @@ async function executeReadOnlySql(config, sqlText) {
     throw new Error(`Tipo de ERP "${config.erpType}" não suporta consulta SQL direta.`);
   }
 
-  const limited = rows.slice(0, 1000);
+  const limited = rows.slice(0, 5000);
   const columns = limited.length > 0 ? Object.keys(limited[0]) : [];
-  return { columns, rows: limited, total_returned: limited.length, truncated: rows.length > 1000 };
+  return { columns, rows: limited, total_returned: limited.length, truncated: rows.length > 5000 };
 }
 
 module.exports = {

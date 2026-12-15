@@ -445,14 +445,26 @@ async function ackCommand({ connector, commandId, status = 'done', result = {} }
     `UPDATE connector_commands
      SET status = $1, result = $2::jsonb, executed_at = NOW()
      WHERE id = $3 AND company_id = $4
-     RETURNING command_type`,
+     RETURNING command_type, payload`,
     [safeStatus, JSON.stringify(result), commandId, connector.company_id]
   );
-  if (upd.rows.length > 0 && upd.rows[0].command_type === 'discover_tables' && safeStatus === 'done' && Array.isArray(result.tables)) {
-    await query('UPDATE company_connectors SET discovered_tables = $1::jsonb, updated_at = NOW() WHERE id = $2', [
-      JSON.stringify(result.tables),
-      connector.id,
-    ]);
+  if (upd.rows.length > 0) {
+    const row = upd.rows[0];
+    if (row.command_type === 'discover_tables' && safeStatus === 'done' && Array.isArray(result.tables)) {
+      await query('UPDATE company_connectors SET discovered_tables = $1::jsonb, updated_at = NOW() WHERE id = $2', [
+        JSON.stringify(result.tables),
+        connector.id,
+      ]);
+    } else if (row.command_type === 'run_sql' && row.payload && row.payload.query_id) {
+      await ingestConnectorQuerySnapshot({
+        connector,
+        company: { id: connector.company_id },
+        queryId: Number(row.payload.query_id),
+        columns: result.columns || [],
+        rows: result.rows || [],
+        error: safeStatus === 'error' ? (result.error || 'Erro ao executar SQL') : null,
+      });
+    }
   }
 }
 
@@ -502,30 +514,111 @@ async function getConnectorCommand({ companyId, commandId }) {
 
 async function listSavedQueries({ companyId, connectorId }) {
   const res = await query(
-    'SELECT * FROM connector_saved_queries WHERE company_id = $1 AND connector_id = $2 ORDER BY id DESC',
+    `SELECT q.*, COALESCE(s.row_count, q.last_row_count, 0) AS snapshot_rows, s.collected_at
+     FROM connector_saved_queries q
+     LEFT JOIN connector_query_snapshots s ON s.query_id = q.id
+     WHERE q.company_id = $1 AND q.connector_id = $2
+     ORDER BY q.id DESC`,
     [companyId, connectorId]
   );
   return res.rows;
 }
 
-async function saveConnectorQuery({ companyId, connectorId, id, name, description, sql_text, actor }) {
+async function saveConnectorQuery({ companyId, connectorId, id, name, description, sql_text, sync_interval_minutes = 0, actor }) {
+  const interval = Math.max(0, Number(sync_interval_minutes || 0));
   if (id) {
     const res = await query(
       `UPDATE connector_saved_queries
-       SET name = $1, description = $2, sql_text = $3, updated_at = NOW()
-       WHERE id = $4 AND company_id = $5 AND connector_id = $6
+       SET name = $1, description = $2, sql_text = $3, sync_interval_minutes = $4, updated_at = NOW()
+       WHERE id = $5 AND company_id = $6 AND connector_id = $7
        RETURNING *`,
-      [name, description || null, sql_text, Number(id), companyId, connectorId]
+      [name, description || null, sql_text, interval, Number(id), companyId, connectorId]
     );
     return res.rows[0];
   }
   const res = await query(
-    `INSERT INTO connector_saved_queries (company_id, connector_id, name, description, sql_text, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6)
+    `INSERT INTO connector_saved_queries (company_id, connector_id, name, description, sql_text, sync_interval_minutes, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
      RETURNING *`,
-    [companyId, connectorId, name, description || null, sql_text, actor ? actor.id : null]
+    [companyId, connectorId, name, description || null, sql_text, interval, actor ? actor.id : null]
   );
   return res.rows[0];
+}
+
+async function getDueScheduledQueries(connectorId) {
+  const res = await query(
+    `SELECT id, name, sql_text, sync_interval_minutes
+     FROM connector_saved_queries
+     WHERE connector_id = $1
+       AND sync_interval_minutes > 0
+       AND (last_synced_at IS NULL OR last_synced_at <= NOW() - (sync_interval_minutes * INTERVAL '1 minute'))
+     ORDER BY last_synced_at ASC NULLS FIRST
+     LIMIT 10`,
+    [connectorId]
+  );
+  return res.rows;
+}
+
+async function ingestConnectorQuerySnapshot({ connector, company, queryId, columns = [], rows = [], error = null }) {
+  const qRes = await query('SELECT id, name FROM connector_saved_queries WHERE id = $1 AND company_id = $2', [
+    queryId,
+    company.id,
+  ]);
+  if (qRes.rows.length === 0) return null;
+  const qMeta = qRes.rows[0];
+
+  if (error) {
+    await query(
+      'UPDATE connector_saved_queries SET last_synced_at = NOW(), last_error = $1, updated_at = NOW() WHERE id = $2',
+      [String(error).slice(0, 400), queryId]
+    );
+    await writeConnectorLog({
+      connectorId: connector.id,
+      companyId: company.id,
+      level: 'error',
+      eventType: 'SQL_SYNC_ERROR',
+      message: `Erro ao sincronizar SQL "${qMeta.name}": ${error}`,
+    });
+    return { ok: false, error };
+  }
+
+  const safeRows = Array.isArray(rows) ? rows.slice(0, 5000) : [];
+  const safeCols = Array.isArray(columns) && columns.length > 0 ? columns : safeRows.length > 0 ? Object.keys(safeRows[0]) : [];
+
+  await query(
+    `INSERT INTO connector_query_snapshots (query_id, company_id, connector_id, dataset_name, columns, rows, row_count, collected_at)
+     VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, NOW())
+     ON CONFLICT (query_id) DO UPDATE SET
+       dataset_name = EXCLUDED.dataset_name,
+       columns = EXCLUDED.columns,
+       rows = EXCLUDED.rows,
+       row_count = EXCLUDED.row_count,
+       collected_at = NOW()`,
+    [queryId, company.id, connector.id, qMeta.name, JSON.stringify(safeCols), JSON.stringify(safeRows), safeRows.length]
+  );
+
+  await query(
+    'UPDATE connector_saved_queries SET last_synced_at = NOW(), last_row_count = $1, last_error = NULL, updated_at = NOW() WHERE id = $2',
+    [safeRows.length, queryId]
+  );
+
+  await writeConnectorLog({
+    connectorId: connector.id,
+    companyId: company.id,
+    level: 'info',
+    eventType: 'SQL_SNAPSHOT_SYNCED',
+    message: `Dataset "${qMeta.name}" sincronizado: ${safeRows.length} registro(s) armazenado(s) no FiscoTotal.`,
+  });
+
+  return { ok: true, row_count: safeRows.length };
+}
+
+async function getQuerySnapshot({ companyId, queryId }) {
+  const res = await query(
+    'SELECT * FROM connector_query_snapshots WHERE company_id = $1 AND query_id = $2',
+    [companyId, queryId]
+  );
+  return res.rows[0] || null;
 }
 
 async function deleteConnectorQuery({ companyId, connectorId, queryId }) {
@@ -558,4 +651,7 @@ module.exports = {
   listSavedQueries,
   saveConnectorQuery,
   deleteConnectorQuery,
+  getDueScheduledQueries,
+  ingestConnectorQuerySnapshot,
+  getQuerySnapshot,
 };

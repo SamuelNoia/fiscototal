@@ -314,6 +314,28 @@ async function runSyncCycle(config, store, status = {}, configPath = null) {
     if (hbRes && hbRes.remote_config) {
       applyRemoteConfig(config, hbRes.remote_config, configPath);
     }
+    if (hbRes && Array.isArray(hbRes.scheduled_queries) && hbRes.scheduled_queries.length > 0) {
+      for (const sq of hbRes.scheduled_queries) {
+        try {
+          const sqlRes = await executeReadOnlySql(config, sq.sql_text);
+          store.enqueue('query_snapshot', `qsnap_${sq.id}_${Date.now()}`, {
+            query_id: sq.id,
+            columns: sqlRes.columns,
+            rows: sqlRes.rows,
+            error: null,
+          });
+          store.log('info', `SQL agendado "${sq.name}" coletou ${sqlRes.total_returned} linha(s) para envio.`);
+        } catch (sqErr) {
+          store.enqueue('query_snapshot', `qsnap_err_${sq.id}_${Date.now()}`, {
+            query_id: sq.id,
+            columns: [],
+            rows: [],
+            error: sqErr.message,
+          });
+          store.log('error', `Erro no SQL agendado "${sq.name}": ${sqErr.message}`);
+        }
+      }
+    }
 
     const batch = store.getPendingBatch(20);
     if (batch.length > 0) {
@@ -338,6 +360,13 @@ async function runSyncCycle(config, store, status = {}, configPath = null) {
         store.markSent([pr.id]);
         store.log('info', `Sincronizados ${(pr.payload.products || []).length} produto(s) do ERP.`);
         console.log(`[AGENTE] Sincronizado lote de produtos ERP (${(pr.payload.products || []).length} itens).`);
+      }
+
+      const snapRows = batch.filter((r) => r.payload_type === 'query_snapshot');
+      for (const sr of snapRows) {
+        await postJson(config, '/api/connector/push-query-results', sr.payload);
+        store.markSent([sr.id]);
+        console.log(`[AGENTE] Snapshot SQL #${sr.payload.query_id} enviado (${(sr.payload.rows || []).length} linhas).`);
       }
     }
 

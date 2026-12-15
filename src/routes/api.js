@@ -65,6 +65,9 @@ const {
   listSavedQueries,
   saveConnectorQuery,
   deleteConnectorQuery,
+  getDueScheduledQueries,
+  ingestConnectorQuerySnapshot,
+  getQuerySnapshot,
 } = require('../services/connectorService');
 const {
   getOllamaStatus,
@@ -213,12 +216,27 @@ async function handleApi(req, res) {
           message: body.message,
           details: body.details,
         });
+        const scheduledQueries = await getDueScheduledQueries(connector.id);
         return sendJson(res, 200, {
           ok: true,
           connector: updated,
           remote_config: buildRemoteConfigForAgent(connector),
+          scheduled_queries: scheduledQueries,
           company: { id: company.id, cnpj: company.cnpj, razao_social: company.razao_social },
         });
+      }
+
+      if (pathname === '/api/connector/push-query-results' && method === 'POST') {
+        const body = await readJson(req, 25 * 1024 * 1024);
+        const resSnap = await ingestConnectorQuerySnapshot({
+          connector,
+          company,
+          queryId: Number(body.query_id),
+          columns: body.columns || [],
+          rows: body.rows || [],
+          error: body.error || null,
+        });
+        return sendJson(res, 200, { ok: true, ...(resSnap || {}) });
       }
 
       if (pathname === '/api/connector/push-invoices' && method === 'POST') {
@@ -715,9 +733,19 @@ async function handleApi(req, res) {
         name: body.name,
         description: body.description,
         sql_text: body.sql_text,
+        sync_interval_minutes: Number(body.sync_interval_minutes || 0),
         actor: user,
       });
       return sendJson(res, 201, { query: saved });
+    }
+
+    const connQuerySnapMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors\/(\d+)\/queries\/(\d+)\/snapshot$/);
+    if (connQuerySnapMatch && method === 'GET') {
+      const companyId = Number(connQuerySnapMatch[1]);
+      const queryId = Number(connQuerySnapMatch[3]);
+      await resolveScopedCompanyIds(user, companyId);
+      const snapshot = await getQuerySnapshot({ companyId, queryId });
+      return sendJson(res, 200, { snapshot });
     }
 
     const connQueryDelMatch = pathname.match(/^\/api\/companies\/(\d+)\/connectors\/(\d+)\/queries\/(\d+)$/);
