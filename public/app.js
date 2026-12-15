@@ -2954,7 +2954,12 @@ async function openConnectorAdminModal(company, connector) {
         lastQueryResult = result;
         const cols = result.columns || [];
         const rows = result.rows || [];
-        statusEl.textContent = `${rows.length} linha(s) retornada(s)${result.truncated ? ' (limitado a 1000)' : ''}.`;
+        statusEl.textContent = `${rows.length} linha(s) retornada(s)${result.truncated ? ' (limitado a 5000)' : ''}.`;
+        if (queryId) {
+          const snapBtn = document.querySelector(`[data-sql-snap="${queryId}"]`);
+          const cell = snapBtn && snapBtn.closest('tr') ? snapBtn.closest('tr').children[2] : null;
+          if (cell) cell.innerHTML = `<strong>${rows.length}</strong> linha(s)<div>${fmtDate(new Date().toISOString())}</div>`;
+        }
         if (rows.length === 0) {
           resultEl.innerHTML = '<p class="muted-sm">Consulta executada sem registros.</p>';
           return;
@@ -4141,7 +4146,12 @@ async function openConnectorAdminModal(company, connector) {
         lastQueryResult = result;
         const cols = result.columns || [];
         const rows = result.rows || [];
-        statusEl.textContent = `${rows.length} linha(s) retornada(s)${result.truncated ? ' (limitado a 1000)' : ''}.`;
+        statusEl.textContent = `${rows.length} linha(s) retornada(s)${result.truncated ? ' (limitado a 5000)' : ''}.`;
+        if (queryId) {
+          const snapBtn = document.querySelector(`[data-sql-snap="${queryId}"]`);
+          const cell = snapBtn && snapBtn.closest('tr') ? snapBtn.closest('tr').children[2] : null;
+          if (cell) cell.innerHTML = `<strong>${rows.length}</strong> linha(s)<div>${fmtDate(new Date().toISOString())}</div>`;
+        }
         if (rows.length === 0) {
           resultEl.innerHTML = '<p class="muted-sm">Consulta executada sem registros.</p>';
           return;
