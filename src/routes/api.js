@@ -731,6 +731,7 @@ async function handleApi(req, res) {
         connectorId,
         id: body.id || null,
         name: body.name,
+        query_role: body.query_role || 'custom',
         description: body.description,
         sql_text: body.sql_text,
         sync_interval_minutes: Number(body.sync_interval_minutes || 0),
@@ -1197,9 +1198,10 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
         return sendJson(res, 400, { error: 'Nome e tipo da regra são obrigatórios.' });
       }
       const cleanConfig = sanitizeRuleConfig(body.rule_type, body.config || {});
+      const appliesTo = ['all', 'entrada', 'saida'].includes(body.applies_to) ? body.applies_to : 'all';
       const ins = await query(
-        `INSERT INTO business_rules (company_id, name, description, rule_type, config, severity, created_by)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7) RETURNING *`,
+        `INSERT INTO business_rules (company_id, name, description, rule_type, config, severity, applies_to, created_by)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8) RETURNING *`,
         [
           companyId,
           body.name.trim(),
@@ -1207,6 +1209,7 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
           body.rule_type,
           JSON.stringify(cleanConfig),
           body.severity === 'warning' ? 'warning' : 'divergence',
+          appliesTo,
           user.id,
         ]
       );
@@ -1267,6 +1270,7 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
 
       const status = urlObj.searchParams.get('status');
       const operationType = urlObj.searchParams.get('operation_type');
+      const docCategory = urlObj.searchParams.get('doc_category');
       const search = (urlObj.searchParams.get('q') || '').trim();
       const fromParam = urlObj.searchParams.get('from');
       const toParam = urlObj.searchParams.get('to');
@@ -1277,6 +1281,10 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       if (operationType && (operationType === 'entrada' || operationType === 'saida')) {
         params.push(operationType);
         filters.push(`i.operation_type = $${params.length}`);
+      }
+      if (docCategory && (docCategory === 'fiscal' || docCategory === 'cupom')) {
+        params.push(docCategory);
+        filters.push(`COALESCE(i.doc_category, 'fiscal') = $${params.length}`);
       }
 
       if (status && status !== 'all') {
@@ -1312,7 +1320,7 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       const listRes = await query(
         `SELECT i.id, i.company_id, c.razao_social AS company_name, c.cnpj AS company_cnpj,
                 i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source,
-                i.operation_type, i.supplier_cnpj, i.supplier_name, i.supplier_uf,
+                i.operation_type, COALESCE(i.doc_category, 'fiscal') AS doc_category, i.supplier_cnpj, i.supplier_name, i.supplier_uf,
                 i.total_products, i.total_icms, i.total_icms_st, i.total_ibs, i.total_cbs, i.total_value,
                 i.status, i.divergences, i.divergence_count, i.fiscal_notes,
                 i.original_snapshot->>'nature_op' AS nature_op,
@@ -1650,6 +1658,7 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       const from = urlObj.searchParams.get('from');
       const to = urlObj.searchParams.get('to');
       const operationType = urlObj.searchParams.get('operation_type') || '';
+      const docCategory = urlObj.searchParams.get('doc_category') || '';
       const ncm = urlObj.searchParams.get('ncm') || '';
       const cClassTrib = urlObj.searchParams.get('c_class_trib') || '';
       const stFilter = urlObj.searchParams.get('st_filter') || '';
@@ -1659,6 +1668,7 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
         from,
         to,
         operationType,
+        docCategory,
         ncm,
         cClassTrib,
         stFilter,

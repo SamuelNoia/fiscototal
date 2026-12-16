@@ -135,12 +135,13 @@ async function evaluateInvoiceAgainstRules(client, { companyId, header, items, i
   };
 }
 
-async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu = null, actor }) {
+async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu = null, actor, docCategory = null, operationTypeOverride = null }) {
   const snapshot = buildSnapshot(parsedNFe);
   const totals = snapshot.totals;
   const items = snapshot.items;
   const isSummary = parsedNFe.kind === 'resNFe';
-  const operationType = resolveOperationType(parsedNFe, company.cnpj);
+  const operationType = operationTypeOverride || resolveOperationType(parsedNFe, company.cnpj);
+  const resolvedDocCategory = docCategory || (parsedNFe.doc_category === 'cupom' ? 'cupom' : 'fiscal');
 
   return withTransaction(async (client) => {
     const existing = await client.query(
@@ -254,14 +255,14 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
         company_id, access_key, nfe_number, series, model, issued_at,
         source, nsu, supplier_cnpj, supplier_name, supplier_ie, supplier_uf,
         total_products, total_freight, total_discount, total_icms, total_icms_st,
-        total_ipi, total_pis, total_cofins, total_ibs, total_cbs, total_is, total_value, operation_type,
+        total_ipi, total_pis, total_cofins, total_ibs, total_cbs, total_is, total_value, operation_type, doc_category,
         status, original_snapshot, current_data, raw_xml, divergences, divergence_count, fiscal_notes
       ) VALUES (
         $1, $2, $3, $4, $5, $6,
         $7, $8, $9, $10, $11, $12,
         $13, $14, $15, $16, $17,
-        $18, $19, $20, $21, $22, $23, $24, $25,
-        $26, $27::jsonb, $28::jsonb, $29, $30::jsonb, $31, $32
+        $18, $19, $20, $21, $22, $23, $24, $25, $26,
+        $27, $28::jsonb, $29::jsonb, $30, $31::jsonb, $32, $33
       ) RETURNING *`,
       [
         company.id,
@@ -289,6 +290,7 @@ async function ingestParsedNFe({ company, parsedNFe, source = 'xml_import', nsu 
         totals.total_is || 0,
         totals.total_value,
         operationType,
+        resolvedDocCategory,
         initialStatus,
         JSON.stringify(snapshot),
         JSON.stringify(snapshot),

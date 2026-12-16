@@ -436,3 +436,21 @@ test('AI assistant SQL guard enforces read-only SELECT and company_id parameter'
   assert.throws(() => validateSafeSelectSql('SELECT * FROM invoices; DROP TABLE users'), /Múltiplas instruções/);
   assert.throws(() => validateSafeSelectSql('SELECT * FROM invoices'), /empresas autorizadas/);
 });
+
+test('Rule engine respects applies_to for Compras (entrada) vs Vendas (saida)', () => {
+  const { evaluateBusinessRules } = require('../src/services/ruleEngine');
+
+  const rules = [
+    { id: 1, name: 'CFOP Compra', rule_type: 'cfop_allowed', applies_to: 'entrada', active: true, severity: 'divergence', config: { codes: ['1102'] } },
+    { id: 2, name: 'CFOP Venda', rule_type: 'cfop_allowed', applies_to: 'saida', active: true, severity: 'divergence', config: { codes: ['5102'] } },
+  ];
+
+  const buyOk = evaluateBusinessRules(rules, { operation_type: 'entrada' }, [{ item_number: 1, description: 'A', cfop: '1102' }]);
+  assert.equal(buyOk.hasDivergence, false);
+
+  const saleOk = evaluateBusinessRules(rules, { operation_type: 'saida' }, [{ item_number: 1, description: 'A', cfop: '5102' }]);
+  assert.equal(saleOk.hasDivergence, false);
+
+  const saleFail = evaluateBusinessRules(rules, { operation_type: 'saida' }, [{ item_number: 1, description: 'A', cfop: '1102' }]);
+  assert.equal(saleFail.hasDivergence, true);
+});

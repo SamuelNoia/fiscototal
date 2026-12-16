@@ -380,18 +380,21 @@ async function upsertErpProducts({ connector, company, products = [] }) {
       if (!p.erp_code || !p.description) continue;
       await client.query(
         `INSERT INTO company_erp_products (
-          company_id, erp_code, ean_gtin, description, ncm, cest, cst_csosn, cfop_default, c_class_trib, unit, sale_price, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+          company_id, erp_code, ean_gtin, description, ncm, cest, cst_csosn, cfop_default, c_class_trib, unit, sale_price, cost_price, stock_qty, active_flag, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, NOW())
         ON CONFLICT (company_id, erp_code) DO UPDATE SET
-          ean_gtin = EXCLUDED.ean_gtin,
-          description = EXCLUDED.description,
-          ncm = EXCLUDED.ncm,
-          cest = EXCLUDED.cest,
-          cst_csosn = EXCLUDED.cst_csosn,
-          cfop_default = EXCLUDED.cfop_default,
-          c_class_trib = EXCLUDED.c_class_trib,
-          unit = EXCLUDED.unit,
-          sale_price = EXCLUDED.sale_price,
+          ean_gtin = COALESCE(NULLIF(EXCLUDED.ean_gtin, ''), company_erp_products.ean_gtin),
+          description = CASE WHEN EXCLUDED.description <> EXCLUDED.erp_code THEN EXCLUDED.description ELSE company_erp_products.description END,
+          ncm = COALESCE(NULLIF(EXCLUDED.ncm, ''), company_erp_products.ncm),
+          cest = COALESCE(NULLIF(EXCLUDED.cest, ''), company_erp_products.cest),
+          cst_csosn = COALESCE(NULLIF(EXCLUDED.cst_csosn, ''), company_erp_products.cst_csosn),
+          cfop_default = COALESCE(NULLIF(EXCLUDED.cfop_default, ''), company_erp_products.cfop_default),
+          c_class_trib = COALESCE(NULLIF(EXCLUDED.c_class_trib, ''), company_erp_products.c_class_trib),
+          unit = COALESCE(NULLIF(EXCLUDED.unit, ''), company_erp_products.unit),
+          sale_price = CASE WHEN EXCLUDED.sale_price > 0 THEN EXCLUDED.sale_price ELSE company_erp_products.sale_price END,
+          cost_price = CASE WHEN EXCLUDED.cost_price > 0 THEN EXCLUDED.cost_price ELSE company_erp_products.cost_price END,
+          stock_qty = EXCLUDED.stock_qty,
+          active_flag = COALESCE(EXCLUDED.active_flag, company_erp_products.active_flag),
           updated_at = NOW()`,
         [
           company.id,
@@ -405,6 +408,9 @@ async function upsertErpProducts({ connector, company, products = [] }) {
           p.c_class_trib ? String(p.c_class_trib).slice(0, 20) : null,
           p.unit ? String(p.unit).slice(0, 12) : null,
           Number(p.sale_price || 0),
+          Number(p.cost_price || 0),
+          Number(p.stock_qty || 0),
+          p.active_flag ? String(p.active_flag).slice(0, 10) : 'S',
         ]
       );
       upserted += 1;
@@ -524,25 +530,211 @@ async function listSavedQueries({ companyId, connectorId }) {
   return res.rows;
 }
 
-async function saveConnectorQuery({ companyId, connectorId, id, name, description, sql_text, sync_interval_minutes = 0, actor }) {
+async function saveConnectorQuery({ companyId, connectorId, id, name, query_role = 'custom', description, sql_text, sync_interval_minutes = 0, actor }) {
   const interval = Math.max(0, Number(sync_interval_minutes || 0));
+  const role = ['produtos', 'estoque', 'compra_fiscal', 'compra_cupom', 'venda_fiscal', 'venda_cupom', 'custom'].includes(query_role)
+    ? query_role
+    : 'custom';
   if (id) {
     const res = await query(
       `UPDATE connector_saved_queries
-       SET name = $1, description = $2, sql_text = $3, sync_interval_minutes = $4, updated_at = NOW()
-       WHERE id = $5 AND company_id = $6 AND connector_id = $7
+       SET name = $1, query_role = $2, description = $3, sql_text = $4, sync_interval_minutes = $5, updated_at = NOW()
+       WHERE id = $6 AND company_id = $7 AND connector_id = $8
        RETURNING *`,
-      [name, description || null, sql_text, interval, Number(id), companyId, connectorId]
+      [name, role, description || null, sql_text, interval, Number(id), companyId, connectorId]
     );
     return res.rows[0];
   }
   const res = await query(
-    `INSERT INTO connector_saved_queries (company_id, connector_id, name, description, sql_text, sync_interval_minutes, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
+    `INSERT INTO connector_saved_queries (company_id, connector_id, name, query_role, description, sql_text, sync_interval_minutes, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
      RETURNING *`,
-    [companyId, connectorId, name, description || null, sql_text, interval, actor ? actor.id : null]
+    [companyId, connectorId, name, role, description || null, sql_text, interval, actor ? actor.id : null]
   );
   return res.rows[0];
+}
+
+function pickField(row, candidates, fallback = '') {
+  if (!row || typeof row !== 'object') return fallback;
+  const keys = Object.keys(row);
+  for (const cand of candidates) {
+    const found = keys.find((k) => k.toLowerCase() === cand.toLowerCase());
+    if (found !== undefined && row[found] !== null && row[found] !== undefined && row[found] !== '') {
+      return row[found];
+    }
+  }
+  return fallback;
+}
+
+function mapRowsToErpProducts(rows) {
+  return rows
+    .map((r) => {
+      const code = String(pickField(r, ['erp_code', 'codigo', 'produto', 'codprod', 'id'])).trim();
+      if (!code) return null;
+      const desc = String(pickField(r, ['description', 'descricao', 'nome', 'produto_nome'], code)).trim();
+      return {
+        erp_code: code,
+        ean_gtin: String(pickField(r, ['ean_gtin', 'ean', 'codbarras', 'gtin', 'ean13'], '')).trim(),
+        description: desc,
+        ncm: String(pickField(r, ['ncm', 'codncm'], '')).trim(),
+        cest: String(pickField(r, ['cest'], '')).trim(),
+        cst_csosn: String(pickField(r, ['cst_csosn', 'cst', 'csosn'], '')).trim(),
+        cfop_default: String(pickField(r, ['cfop_default', 'cfop'], '')).trim(),
+        c_class_trib: String(pickField(r, ['c_class_trib', 'classtrib'], '')).trim(),
+        unit: String(pickField(r, ['unit', 'unidade', 'un'], 'UN')).trim(),
+        sale_price: Number(pickField(r, ['sale_price', 'prpraticado', 'precovenda', 'preco', 'valor_venda'], 0)),
+        cost_price: Number(pickField(r, ['cost_price', 'custofinal', 'custofabrica', 'custo'], 0)),
+        stock_qty: Number(pickField(r, ['stock_qty', 'estdisponivel', 'estoque', 'saldo', 'qtde'], 0)),
+        active_flag: String(pickField(r, ['active_flag', 'ativo'], 'S')).trim(),
+      };
+    })
+    .filter(Boolean);
+}
+
+async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, rows }) {
+  if (!rows || rows.length === 0) return;
+
+  if (queryRole === 'produtos' || queryRole === 'estoque') {
+    const mapped = mapRowsToErpProducts(rows);
+    if (mapped.length > 0) {
+      await upsertErpProducts({ connector, company, products: mapped });
+    }
+    return;
+  }
+
+  if (['compra_fiscal', 'compra_cupom', 'venda_fiscal', 'venda_cupom'].includes(queryRole)) {
+    const operationType = queryRole.startsWith('venda') ? 'saida' : 'entrada';
+    const docCategory = queryRole.endsWith('cupom') ? 'cupom' : 'fiscal';
+    const actor = { id: null, name: `Conector (${queryRole})`, role: 'system' };
+
+    // Group rows by document key / number
+    const grouped = new Map();
+    for (let idx = 0; idx < rows.length; idx += 1) {
+      const r = rows[idx];
+      const rawXml = String(pickField(r, ['raw_xml', 'xml'], '')).trim();
+      const rawKey = cleanDigits(pickField(r, ['access_key', 'chave', 'chavenfe', 'chnfe'], ''));
+      const docNum = String(pickField(r, ['nfe_number', 'numero', 'nf', 'cupom', 'coo', 'doc_id', 'documento'], `D${idx + 1}`)).trim();
+      const issuedAt = pickField(r, ['issued_at', 'data', 'emissao', 'dtemissao', 'dtmov'], new Date().toISOString());
+      const dateTag = String(issuedAt).slice(0, 10).replace(/\D/g, '');
+      const syntheticKey =
+        rawKey.length === 44
+          ? rawKey
+          : `${docCategory === 'cupom' ? 'CUP' : 'ERP'}${operationType === 'saida' ? 'S' : 'E'}${dateTag}${docNum.replace(/\W/g, '')}`.slice(0, 44).padEnd(16, '0');
+
+      if (!grouped.has(syntheticKey)) {
+        grouped.set(syntheticKey, {
+          rawXml,
+          accessKey: syntheticKey,
+          nfeNumber: docNum.slice(0, 20),
+          issuedAt,
+          partyCnpj: cleanDigits(pickField(r, ['cnpj', 'supplier_cnpj', 'dest_cnpj', 'cpf_cnpj'], company.cnpj || '00000000000000')),
+          partyName: String(pickField(r, ['supplier_name', 'dest_name', 'fornecedor', 'cliente', 'razao_social', 'nome'], docCategory === 'cupom' ? 'Consumidor / Cupom' : 'Parceiro ERP')).slice(0, 200),
+          partyUf: String(pickField(r, ['uf', 'supplier_uf', 'dest_uf'], company.uf || 'SP')).slice(0, 2),
+          items: [],
+        });
+      }
+
+      const doc = grouped.get(syntheticKey);
+      const qty = Number(pickField(r, ['quantity', 'quantidade', 'qtde', 'qtd'], 1));
+      const totalVal = Number(pickField(r, ['total_value', 'valor_total', 'vltotal', 'valor', 'total'], 0));
+      const unitVal = Number(pickField(r, ['unit_value', 'valor_unitario', 'vlunit'], qty > 0 ? totalVal / qty : totalVal));
+
+      doc.items.push({
+        item_number: doc.items.length + 1,
+        product_code: String(pickField(r, ['product_code', 'erp_code', 'codigo', 'produto'], '')).slice(0, 80),
+        ean_gtin: String(pickField(r, ['ean_gtin', 'ean', 'codbarras', 'gtin'], 'SEM GTIN')).slice(0, 30),
+        description: String(pickField(r, ['description', 'descricao', 'produto_nome'], `Item ${docNum}`)).slice(0, 255),
+        ncm: cleanDigits(pickField(r, ['ncm', 'codncm'], '')),
+        cfop: cleanDigits(pickField(r, ['cfop'], operationType === 'saida' ? '5102' : '1102')),
+        cst_csosn: cleanDigits(pickField(r, ['cst_csosn', 'cst', 'csosn'], '')),
+        unit: String(pickField(r, ['unit', 'unidade', 'un'], 'UN')).slice(0, 12),
+        quantity: qty,
+        unit_value: unitVal,
+        total_value: totalVal,
+        discount_value: Number(pickField(r, ['discount_value', 'desconto'], 0)),
+        icms_value: Number(pickField(r, ['icms_value', 'icms', 'vlicms'], 0)),
+        icms_st_bc: Number(pickField(r, ['icms_st_bc', 'bc_st'], 0)),
+        icms_st_rate: Number(pickField(r, ['icms_st_rate', 'aliq_st'], 0)),
+        icms_st_value: Number(pickField(r, ['icms_st_value', 'icms_st', 'vlst'], 0)),
+        ipi_value: Number(pickField(r, ['ipi_value', 'ipi'], 0)),
+        pis_value: Number(pickField(r, ['pis_value', 'pis'], 0)),
+        cofins_value: Number(pickField(r, ['cofins_value', 'cofins'], 0)),
+        ibscbs_cst: String(pickField(r, ['ibscbs_cst'], '')),
+        c_class_trib: String(pickField(r, ['c_class_trib', 'classtrib'], '')),
+        ibscbs_bc: Number(pickField(r, ['ibscbs_bc'], 0)),
+        ibs_value: Number(pickField(r, ['ibs_value', 'ibs'], 0)),
+        cbs_value: Number(pickField(r, ['cbs_value', 'cbs'], 0)),
+      });
+    }
+
+    for (const doc of grouped.values()) {
+      try {
+        if (doc.rawXml) {
+          const parsed = parseNFeXml(doc.rawXml);
+          await ingestParsedNFe({
+            company,
+            parsedNFe: parsed,
+            source: 'xml_import',
+            actor,
+            docCategory,
+            operationTypeOverride: operationType,
+          });
+        } else {
+          const sumVal = doc.items.reduce((a, it) => a + it.total_value, 0);
+          const sumIcms = doc.items.reduce((a, it) => a + it.icms_value, 0);
+          const sumSt = doc.items.reduce((a, it) => a + it.icms_st_value, 0);
+          const sumIpi = doc.items.reduce((a, it) => a + it.ipi_value, 0);
+          const sumPis = doc.items.reduce((a, it) => a + it.pis_value, 0);
+          const sumCof = doc.items.reduce((a, it) => a + it.cofins_value, 0);
+          const sumIbs = doc.items.reduce((a, it) => a + it.ibs_value, 0);
+          const sumCbs = doc.items.reduce((a, it) => a + it.cbs_value, 0);
+          const parsedLike = {
+            kind: 'procNFe',
+            access_key: doc.accessKey,
+            nfe_number: doc.nfeNumber,
+            series: '1',
+            model: docCategory === 'cupom' ? '65' : '55',
+            tp_nf: operationType === 'saida' ? '1' : '0',
+            doc_category: docCategory,
+            issued_at: doc.issuedAt,
+            nature_op: docCategory === 'cupom' ? (operationType === 'saida' ? 'VENDA_CUPOM' : 'COMPRA_CUPOM') : (operationType === 'saida' ? 'VENDA' : 'COMPRA'),
+            supplier_cnpj: operationType === 'saida' ? (company.cnpj || '00000000000000') : doc.partyCnpj,
+            supplier_name: operationType === 'saida' ? (company.razao_social || 'Empresa') : doc.partyName,
+            supplier_ie: '',
+            supplier_uf: doc.partyUf,
+            dest_cnpj: operationType === 'saida' ? doc.partyCnpj : (company.cnpj || '00000000000000'),
+            dest_name: operationType === 'saida' ? doc.partyName : (company.razao_social || 'Empresa'),
+            totals: {
+              total_products: sumVal,
+              total_freight: 0,
+              total_discount: 0,
+              total_icms: sumIcms,
+              total_icms_st: sumSt,
+              total_ipi: sumIpi,
+              total_pis: sumPis,
+              total_cofins: sumCof,
+              total_ibs: sumIbs,
+              total_cbs: sumCbs,
+              total_is: 0,
+              total_value: sumVal + sumSt + sumIpi,
+            },
+            items: doc.items,
+            raw_xml: '',
+          };
+          await ingestParsedNFe({
+            company,
+            parsedNFe: parsedLike,
+            source: 'xml_import',
+            actor,
+            docCategory,
+            operationTypeOverride: operationType,
+          });
+        }
+      } catch {
+        // skip malformed individual row without failing whole batch
+      }
+    }
+  }
 }
 
 async function getDueScheduledQueries(connectorId) {
@@ -560,7 +752,7 @@ async function getDueScheduledQueries(connectorId) {
 }
 
 async function ingestConnectorQuerySnapshot({ connector, company, queryId, columns = [], rows = [], error = null }) {
-  const qRes = await query('SELECT id, name FROM connector_saved_queries WHERE id = $1 AND company_id = $2', [
+  const qRes = await query('SELECT id, name, query_role FROM connector_saved_queries WHERE id = $1 AND company_id = $2', [
     queryId,
     company.id,
   ]);
@@ -607,8 +799,17 @@ async function ingestConnectorQuerySnapshot({ connector, company, queryId, colum
     companyId: company.id,
     level: 'info',
     eventType: 'SQL_SNAPSHOT_SYNCED',
-    message: `Dataset "${qMeta.name}" sincronizado: ${safeRows.length} registro(s) armazenado(s) no FiscoTotal.`,
+    message: `Dataset "${qMeta.name}" (${qMeta.query_role}) sincronizado: ${safeRows.length} registro(s) armazenado(s) no FiscoTotal.`,
   });
+
+  if (qMeta.query_role && qMeta.query_role !== 'custom') {
+    await ingestRoleRowsIntoCoreTables({
+      connector,
+      company,
+      queryRole: qMeta.query_role,
+      rows: safeRows,
+    });
+  }
 
   return { ok: true, row_count: safeRows.length };
 }

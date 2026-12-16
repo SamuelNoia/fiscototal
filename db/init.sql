@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS business_rules (
   id SERIAL PRIMARY KEY,
   company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
   name VARCHAR(160) NOT NULL,
+  query_role VARCHAR(30) NOT NULL DEFAULT 'custom',
   description TEXT,
   rule_type VARCHAR(50) NOT NULL CHECK (
     rule_type IN (
@@ -79,6 +80,7 @@ CREATE TABLE IF NOT EXISTS business_rules (
   ),
   config JSONB NOT NULL DEFAULT '{}'::jsonb,
   severity VARCHAR(20) NOT NULL DEFAULT 'divergence' CHECK (severity IN ('divergence', 'warning')),
+  applies_to VARCHAR(10) NOT NULL DEFAULT 'all' CHECK (applies_to IN ('all', 'entrada', 'saida')),
   active BOOLEAN NOT NULL DEFAULT TRUE,
   created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -113,6 +115,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   total_is NUMERIC(14, 2) NOT NULL DEFAULT 0,
   total_value NUMERIC(14, 2) NOT NULL DEFAULT 0,
   operation_type VARCHAR(10) NOT NULL DEFAULT 'entrada' CHECK (operation_type IN ('entrada', 'saida')),
+  doc_category VARCHAR(20) NOT NULL DEFAULT 'fiscal' CHECK (doc_category IN ('fiscal', 'cupom')),
   status VARCHAR(30) NOT NULL DEFAULT 'divergencia' CHECK (
     status IN ('divergencia', 'em_analise', 'pronta_entrada', 'entrada_realizada')
   ),
@@ -356,6 +359,7 @@ CREATE TABLE IF NOT EXISTS connector_saved_queries (
   company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
   connector_id INTEGER NOT NULL REFERENCES company_connectors(id) ON DELETE CASCADE,
   name VARCHAR(160) NOT NULL,
+  query_role VARCHAR(30) NOT NULL DEFAULT 'custom',
   description TEXT,
   sql_text TEXT NOT NULL,
   sync_interval_minutes INTEGER NOT NULL DEFAULT 0,
@@ -385,7 +389,14 @@ ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS sync_interval_minut
 ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;
 ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS last_row_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS last_error TEXT;
+ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS query_role VARCHAR(30) NOT NULL DEFAULT 'custom';
+ALTER TABLE business_rules ADD COLUMN IF NOT EXISTS applies_to VARCHAR(10) NOT NULL DEFAULT 'all';
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS doc_category VARCHAR(20) NOT NULL DEFAULT 'fiscal';
+ALTER TABLE company_erp_products ADD COLUMN IF NOT EXISTS cost_price NUMERIC(14, 4) NOT NULL DEFAULT 0;
+ALTER TABLE company_erp_products ADD COLUMN IF NOT EXISTS stock_qty NUMERIC(14, 4) NOT NULL DEFAULT 0;
+ALTER TABLE company_erp_products ADD COLUMN IF NOT EXISTS active_flag VARCHAR(10) DEFAULT 'S';
 CREATE INDEX IF NOT EXISTS idx_cqs_company ON connector_query_snapshots(company_id);
+CREATE INDEX IF NOT EXISTS idx_invoices_op_cat ON invoices(company_id, operation_type, doc_category, issued_at DESC);
 
 CREATE TABLE IF NOT EXISTS connector_logs (
   id SERIAL PRIMARY KEY,
@@ -424,6 +435,9 @@ CREATE TABLE IF NOT EXISTS company_erp_products (
   c_class_trib VARCHAR(20),
   unit VARCHAR(12),
   sale_price NUMERIC(14, 4) NOT NULL DEFAULT 0,
+  cost_price NUMERIC(14, 4) NOT NULL DEFAULT 0,
+  stock_qty NUMERIC(14, 4) NOT NULL DEFAULT 0,
+  active_flag VARCHAR(10) DEFAULT 'S',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (company_id, erp_code)
 );

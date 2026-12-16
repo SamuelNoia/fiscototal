@@ -23,10 +23,11 @@ const state = {
   selectedCompanyId: 'all',
   activeTab: 'dashboard',
   kanbanFilters: getDefaultKanbanFilters(),
-  reportSubTab: 'st_audit',
+  reportSubTab: 'doc_category',
   reportFrom: '',
   reportTo: '',
   reportOpType: '',
+  reportDocCat: '',
   reportNcm: '',
   reportClassTrib: '',
   reportStFilter: '',
@@ -178,7 +179,8 @@ function getNavItems() {
   const role = state.user.role;
   const items = [
     { id: 'dashboard', label: role === 'company_user' ? 'Operação NF-e' : 'Painel Geral' },
-    { id: 'kanban', label: 'Kanban Fiscal' },
+    { id: 'kanban_compras', label: 'Kanban Compras' },
+    { id: 'kanban_vendas', label: 'Kanban Vendas' },
   ];
   if (role === 'company_user') {
     items.push({ id: 'import_xml', label: 'Importar XML' });
@@ -246,7 +248,8 @@ async function navigate(tab) {
 
   try {
     if (tab === 'dashboard') await renderDashboard();
-    else if (tab === 'kanban') await renderKanban();
+    else if (tab === 'kanban' || tab === 'kanban_compras') await renderKanban('entrada');
+    else if (tab === 'kanban_vendas') await renderKanban('saida');
     else if (tab === 'import_xml') await renderImportXmlView();
     else if (tab === 'rules') await renderRulesView();
     else if (tab === 'knowledge') await renderKnowledgeView();
@@ -564,16 +567,21 @@ async function handleManifestCiencia(invoiceId) {
 }
 
 // ==================== KANBAN FISCAL (ACCOUNTANT / ADMIN) ====================
-async function renderKanban() {
+async function renderKanban(fixedOpType = null) {
+  const isSales = fixedOpType === 'saida';
   setHeader(
-    'Kanban Fiscal do Contador',
-    'Notas com divergência de regra caem automaticamente aqui enquanto o usuário vê como Em Análise no Fiscal'
+    isSales ? 'Kanban de Vendas (Fiscal & Cupom)' : 'Kanban de Compras (Fiscal & Cupom)',
+    isSales
+      ? 'Validação fiscal de Venda Fiscal e Venda Cupom com regras tributárias dedicadas'
+      : 'Validação fiscal de Compra Fiscal e Compra Cupom com regras tributárias dedicadas'
   );
 
   const kf = state.kanbanFilters;
+  const effectiveOp = fixedOpType || kf.operationType || '';
   const qs = new URLSearchParams({ company_id: state.selectedCompanyId });
   if (kf.q.trim()) qs.set('q', kf.q.trim());
-  if (kf.operationType) qs.set('operation_type', kf.operationType);
+  if (effectiveOp) qs.set('operation_type', effectiveOp);
+  if (kf.docCategory) qs.set('doc_category', kf.docCategory);
   if (kf.from) qs.set('from', new Date(kf.from).toISOString());
   if (kf.to) {
     const toDt = new Date(kf.to);
@@ -584,12 +592,19 @@ async function renderKanban() {
 
   const { invoices } = await api(`/api/invoices?${qs.toString()}`);
 
-  const columns = [
-    { key: 'divergencia', title: 'Divergência (Regra Violada)', cls: 'col-divergencia' },
-    { key: 'em_analise', title: 'Em Análise Contábil', cls: 'col-em_analise' },
-    { key: 'pronta_entrada', title: 'Pronta para Entrada', cls: 'col-pronta_entrada' },
-    { key: 'entrada_realizada', title: 'Entrada Realizada', cls: 'col-entrada_realizada' },
-  ];
+  const columns = isSales
+    ? [
+        { key: 'divergencia', title: 'Divergência na Venda', cls: 'col-divergencia' },
+        { key: 'em_analise', title: 'Em Análise Contábil', cls: 'col-em_analise' },
+        { key: 'pronta_entrada', title: 'Venda Validada', cls: 'col-pronta_entrada' },
+        { key: 'entrada_realizada', title: 'Conferida / Escriturada', cls: 'col-entrada_realizada' },
+      ]
+    : [
+        { key: 'divergencia', title: 'Divergência (Regra Violada)', cls: 'col-divergencia' },
+        { key: 'em_analise', title: 'Em Análise Contábil', cls: 'col-em_analise' },
+        { key: 'pronta_entrada', title: 'Pronta para Entrada', cls: 'col-pronta_entrada' },
+        { key: 'entrada_realizada', title: 'Entrada Realizada', cls: 'col-entrada_realizada' },
+      ];
 
   const isAccountant = state.user.role === 'accountant' || state.user.role === 'admin';
   const main = document.getElementById('main-content');
@@ -600,11 +615,11 @@ async function renderKanban() {
         <input id="kanban-search" type="search" value="${esc(kf.q)}" placeholder="Nº NF-e, chave de acesso, fornecedor ou CNPJ..." />
       </div>
       <div class="field">
-        <label for="kanban-op-type">Operação</label>
-        <select id="kanban-op-type">
-          <option value="" ${!kf.operationType ? 'selected' : ''}>Todas (Compras e Vendas)</option>
-          <option value="entrada" ${kf.operationType === 'entrada' ? 'selected' : ''}>Compras (Entrada)</option>
-          <option value="saida" ${kf.operationType === 'saida' ? 'selected' : ''}>Vendas (Saída)</option>
+        <label for="kanban-doc-cat">Tipo de Documento</label>
+        <select id="kanban-doc-cat">
+          <option value="" ${!kf.docCategory ? 'selected' : ''}>Todos (Fiscal e Cupom)</option>
+          <option value="fiscal" ${kf.docCategory === 'fiscal' ? 'selected' : ''}>${isSales ? 'Venda Fiscal' : 'Compra Fiscal'}</option>
+          <option value="cupom" ${kf.docCategory === 'cupom' ? 'selected' : ''}>${isSales ? 'Venda Cupom' : 'Compra Cupom'}</option>
         </select>
       </div>
       <div class="field">
@@ -652,7 +667,7 @@ async function renderKanban() {
                         (inv) => `
                         <div class="kanban-card status-${inv.status}">
                           <div class="row-gap" style="justify-content:space-between">
-                            <strong>NF #${esc(inv.nfe_number)} <span class="badge ${inv.operation_type === 'saida' ? 'badge-em_analise' : 'badge-neutral'}" style="font-size:10px">${inv.operation_type === 'saida' ? 'VENDA' : 'COMPRA'}</span></strong>
+                            <strong>#${esc(inv.nfe_number)} <span class="badge ${inv.operation_type === 'saida' ? 'badge-em_analise' : 'badge-neutral'}" style="font-size:10px">${inv.operation_type === 'saida' ? (inv.doc_category === 'cupom' ? 'VENDA CUPOM' : 'VENDA FISCAL') : (inv.doc_category === 'cupom' ? 'COMPRA CUPOM' : 'COMPRA FISCAL')}</span></strong>
                             <strong>${fmtMoney(inv.total_value)}</strong>
                           </div>
                           <div style="font-size:12.5px;font-weight:600">${esc(inv.supplier_name)}</div>
@@ -754,17 +769,18 @@ async function renderKanban() {
     e.preventDefault();
     state.kanbanFilters = {
       q: document.getElementById('kanban-search').value,
-      operationType: document.getElementById('kanban-op-type').value,
+      operationType: fixedOpType || '',
+      docCategory: document.getElementById('kanban-doc-cat').value,
       dateField: document.getElementById('kanban-date-field').value,
       from: document.getElementById('kanban-from').value,
       to: document.getElementById('kanban-to').value,
     };
-    await renderKanban();
+    await renderKanban(fixedOpType);
   });
 
   document.getElementById('kanban-clear-filters').addEventListener('click', async () => {
-    state.kanbanFilters = { q: '', from: '', to: '', dateField: 'issued_at' };
-    await renderKanban();
+    state.kanbanFilters = { q: '', docCategory: '', from: '', to: '', dateField: 'issued_at' };
+    await renderKanban(fixedOpType);
   });
 
   main.querySelectorAll('[data-kanban-open]').forEach((b) => {
@@ -1400,6 +1416,14 @@ async function renderRulesView() {
             <input id="rule-param-val" placeholder="5102, 6102, 5405" />
           </div>
           <div class="field">
+            <label>Aplicar Validação em</label>
+            <select id="rule-applies-to">
+              <option value="all" selected>Compras e Vendas (Ambas)</option>
+              <option value="entrada">Somente Compras (Entradas)</option>
+              <option value="saida">Somente Vendas (Saídas)</option>
+            </select>
+          </div>
+          <div class="field">
             <label>Descrição / Orientação ao Fiscal</label>
             <input id="rule-desc" placeholder="Motivo ou instrução de tratamento" />
           </div>
@@ -1461,7 +1485,7 @@ async function renderRulesView() {
                     <td>${esc(r.company_name)}</td>
                     <td>
                       <strong>${esc(r.name)}</strong>
-                      <div class="muted-sm">${esc(RULE_TYPE_LABELS[r.rule_type] || r.rule_type)}</div>
+                      <div class="muted-sm">${esc(RULE_TYPE_LABELS[r.rule_type] || r.rule_type)} <span class="badge badge-neutral" style="font-size:10px">${r.applies_to === 'entrada' ? 'Compras' : r.applies_to === 'saida' ? 'Vendas' : 'Ambas'}</span></div>
                     </td>
                     <td class="mono">${esc(JSON.stringify(r.config))}</td>
                     <td>
@@ -1570,6 +1594,7 @@ async function renderRulesView() {
           company_id: Number(document.getElementById('rule-company').value),
           name: document.getElementById('rule-name').value,
           rule_type: t,
+          applies_to: document.getElementById('rule-applies-to').value,
           config: cfg,
           description: document.getElementById('rule-desc').value,
         }),
@@ -2769,8 +2794,20 @@ async function openConnectorAdminModal(company, connector) {
 
         <form id="ca-save-sql-form" class="grid-4" style="gap:8px;align-items:end">
           <div class="field">
+            <label>Tipo / Destino no FiscoTotal</label>
+            <select id="ca-sql-role">
+              <option value="produtos">Produtos (Cadastro + Preço)</option>
+              <option value="estoque">Estoque Atual</option>
+              <option value="compra_fiscal">Compra Fiscal</option>
+              <option value="compra_cupom">Compra Cupom</option>
+              <option value="venda_fiscal">Venda Fiscal</option>
+              <option value="venda_cupom">Venda Cupom</option>
+              <option value="custom" selected>Consulta Personalizada</option>
+            </select>
+          </div>
+          <div class="field">
             <label>Nome do SQL / Dataset</label>
-            <input id="ca-sql-name" required placeholder="Ex.: Produtos / Vendas" />
+            <input id="ca-sql-name" required placeholder="Ex.: Vendas 6 Anos / Produtos" />
           </div>
           <div class="field">
             <label>Sincronização Automática</label>
@@ -2783,12 +2820,12 @@ async function openConnectorAdminModal(company, connector) {
               <option value="1440">Diária (24 horas)</option>
             </select>
           </div>
-          <div class="field">
-            <label>Descrição (opcional)</label>
-            <input id="ca-sql-desc" placeholder="Coleta para IA" />
+          <div class="row-gap">
+            <button type="button" id="ca-fill-template" class="btn btn-outline btn-sm" title="Preencher SQL modelo para este tipo">Modelo 6 Anos</button>
+            <button type="submit" class="btn btn-primary btn-sm">Salvar SQL</button>
           </div>
-          <button type="submit" class="btn btn-outline btn-sm">Salvar SQL na Lista</button>
         </form>
+        <input type="hidden" id="ca-sql-desc" value="" />
 
         <div class="field">
           <label>SQL de Consulta (somente SELECT / WITH / SHOW)</label>
@@ -2812,7 +2849,7 @@ async function openConnectorAdminModal(company, connector) {
                     <tr>
                       <td>
                         <strong>${esc(q.name)}</strong>
-                        <div class="muted-sm">${esc(q.description || '')}</div>
+                        <div class="muted-sm"><span class="badge badge-neutral" style="font-size:10px">${esc(q.query_role || 'custom')}</span> ${esc(q.description || '')}</div>
                       </td>
                       <td>
                         ${Number(q.sync_interval_minutes || 0) > 0 ? `<span class="badge badge-pronta_entrada">A cada ${q.sync_interval_minutes} min</span>` : '<span class="badge badge-neutral">Manual</span>'}
@@ -2910,6 +2947,31 @@ async function openConnectorAdminModal(company, connector) {
     }
   });
 
+  document.getElementById('ca-fill-template').addEventListener('click', () => {
+    const role = document.getElementById('ca-sql-role').value;
+    const isMy = connector.erp_type === 'eptus_mysql';
+    const d6 = new Date();
+    d6.setFullYear(d6.getFullYear() - 6);
+    const dt6 = d6.toISOString().slice(0, 10);
+    const templates = {
+      produtos: isMy
+        ? 'SELECT codigo AS erp_code, descricao AS description, ncm, cest, cst AS cst_csosn, preco_venda AS sale_price, custo AS cost_price, estoque AS stock_qty FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 CODIGO AS erp_code, DESCRICAO AS description, NCM AS ncm, CEST AS cest, CST AS cst_csosn, PRECOVENDA AS sale_price, CUSTOFINAL AS cost_price, ESTDISPONIVEL AS stock_qty FROM PRODUTOS',
+      estoque: isMy
+        ? 'SELECT codigo AS erp_code, descricao AS description, ncm, estoque AS stock_qty, custo AS cost_price FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 PRODUTO AS erp_code, PRODUTO AS description, ESTDISPONIVEL AS stock_qty, CUSTOFINAL AS cost_price, PRPRATICADO AS sale_price FROM ESTOQUE',
+      compra_fiscal: `-- Compra Fiscal (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 NF AS nfe_number, CHAVE AS access_key, EMISSAO AS issued_at, FORNECEDOR AS supplier_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, CFOP AS cfop, CST AS cst_csosn, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value, VLICMS AS icms_value, VLST AS icms_st_value FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      compra_cupom: `-- Compra Cupom (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 DOC_ID AS nfe_number, DATA AS issued_at, FORNECEDOR AS supplier_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
+      venda_fiscal: `-- Venda Fiscal (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 NF AS nfe_number, CHAVE AS access_key, EMISSAO AS issued_at, CLIENTE AS dest_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, CFOP AS cfop, CST AS cst_csosn, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value, VLICMS AS icms_value, VLST AS icms_st_value FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      venda_cupom: `-- Venda Cupom (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 COO AS nfe_number, DATA AS issued_at, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value FROM VENDAS_CUPOM WHERE DATA >= '${dt6}'`,
+      custom: 'SELECT FIRST 100 * FROM PRODUTOS',
+    };
+    document.getElementById('ca-sql-text').value = templates[role] || templates.custom;
+    if (!document.getElementById('ca-sql-name').value) {
+      document.getElementById('ca-sql-name').value = role;
+    }
+  });
+
   document.getElementById('ca-save-sql-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const sqlText = document.getElementById('ca-sql-text').value.trim();
@@ -2922,6 +2984,7 @@ async function openConnectorAdminModal(company, connector) {
         method: 'POST',
         body: JSON.stringify({
           name: document.getElementById('ca-sql-name').value,
+          query_role: document.getElementById('ca-sql-role').value,
           sync_interval_minutes: Number(document.getElementById('ca-sql-interval').value || 0),
           description: document.getElementById('ca-sql-desc').value,
           sql_text: sqlText,
@@ -3006,6 +3069,7 @@ async function openConnectorAdminModal(company, connector) {
     b.addEventListener('click', () => {
       const q = queries.find((x) => x.id === Number(b.dataset.sqlLoad));
       if (q) {
+        document.getElementById('ca-sql-role').value = q.query_role || 'custom';
         document.getElementById('ca-sql-name').value = q.name;
         document.getElementById('ca-sql-interval').value = String(q.sync_interval_minutes || 0);
         document.getElementById('ca-sql-desc').value = q.description || '';
@@ -3961,8 +4025,20 @@ async function openConnectorAdminModal(company, connector) {
 
         <form id="ca-save-sql-form" class="grid-4" style="gap:8px;align-items:end">
           <div class="field">
+            <label>Tipo / Destino no FiscoTotal</label>
+            <select id="ca-sql-role">
+              <option value="produtos">Produtos (Cadastro + Preço)</option>
+              <option value="estoque">Estoque Atual</option>
+              <option value="compra_fiscal">Compra Fiscal</option>
+              <option value="compra_cupom">Compra Cupom</option>
+              <option value="venda_fiscal">Venda Fiscal</option>
+              <option value="venda_cupom">Venda Cupom</option>
+              <option value="custom" selected>Consulta Personalizada</option>
+            </select>
+          </div>
+          <div class="field">
             <label>Nome do SQL / Dataset</label>
-            <input id="ca-sql-name" required placeholder="Ex.: Produtos / Vendas" />
+            <input id="ca-sql-name" required placeholder="Ex.: Vendas 6 Anos / Produtos" />
           </div>
           <div class="field">
             <label>Sincronização Automática</label>
@@ -3975,12 +4051,12 @@ async function openConnectorAdminModal(company, connector) {
               <option value="1440">Diária (24 horas)</option>
             </select>
           </div>
-          <div class="field">
-            <label>Descrição (opcional)</label>
-            <input id="ca-sql-desc" placeholder="Coleta para IA" />
+          <div class="row-gap">
+            <button type="button" id="ca-fill-template" class="btn btn-outline btn-sm" title="Preencher SQL modelo para este tipo">Modelo 6 Anos</button>
+            <button type="submit" class="btn btn-primary btn-sm">Salvar SQL</button>
           </div>
-          <button type="submit" class="btn btn-outline btn-sm">Salvar SQL na Lista</button>
         </form>
+        <input type="hidden" id="ca-sql-desc" value="" />
 
         <div class="field">
           <label>SQL de Consulta (somente SELECT / WITH / SHOW)</label>
@@ -4004,7 +4080,7 @@ async function openConnectorAdminModal(company, connector) {
                     <tr>
                       <td>
                         <strong>${esc(q.name)}</strong>
-                        <div class="muted-sm">${esc(q.description || '')}</div>
+                        <div class="muted-sm"><span class="badge badge-neutral" style="font-size:10px">${esc(q.query_role || 'custom')}</span> ${esc(q.description || '')}</div>
                       </td>
                       <td>
                         ${Number(q.sync_interval_minutes || 0) > 0 ? `<span class="badge badge-pronta_entrada">A cada ${q.sync_interval_minutes} min</span>` : '<span class="badge badge-neutral">Manual</span>'}
@@ -4102,6 +4178,31 @@ async function openConnectorAdminModal(company, connector) {
     }
   });
 
+  document.getElementById('ca-fill-template').addEventListener('click', () => {
+    const role = document.getElementById('ca-sql-role').value;
+    const isMy = connector.erp_type === 'eptus_mysql';
+    const d6 = new Date();
+    d6.setFullYear(d6.getFullYear() - 6);
+    const dt6 = d6.toISOString().slice(0, 10);
+    const templates = {
+      produtos: isMy
+        ? 'SELECT codigo AS erp_code, descricao AS description, ncm, cest, cst AS cst_csosn, preco_venda AS sale_price, custo AS cost_price, estoque AS stock_qty FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 CODIGO AS erp_code, DESCRICAO AS description, NCM AS ncm, CEST AS cest, CST AS cst_csosn, PRECOVENDA AS sale_price, CUSTOFINAL AS cost_price, ESTDISPONIVEL AS stock_qty FROM PRODUTOS',
+      estoque: isMy
+        ? 'SELECT codigo AS erp_code, descricao AS description, ncm, estoque AS stock_qty, custo AS cost_price FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 PRODUTO AS erp_code, PRODUTO AS description, ESTDISPONIVEL AS stock_qty, CUSTOFINAL AS cost_price, PRPRATICADO AS sale_price FROM ESTOQUE',
+      compra_fiscal: `-- Compra Fiscal (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 NF AS nfe_number, CHAVE AS access_key, EMISSAO AS issued_at, FORNECEDOR AS supplier_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, CFOP AS cfop, CST AS cst_csosn, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value, VLICMS AS icms_value, VLST AS icms_st_value FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      compra_cupom: `-- Compra Cupom (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 DOC_ID AS nfe_number, DATA AS issued_at, FORNECEDOR AS supplier_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
+      venda_fiscal: `-- Venda Fiscal (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 NF AS nfe_number, CHAVE AS access_key, EMISSAO AS issued_at, CLIENTE AS dest_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, CFOP AS cfop, CST AS cst_csosn, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value, VLICMS AS icms_value, VLST AS icms_st_value FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      venda_cupom: `-- Venda Cupom (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 COO AS nfe_number, DATA AS issued_at, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value FROM VENDAS_CUPOM WHERE DATA >= '${dt6}'`,
+      custom: 'SELECT FIRST 100 * FROM PRODUTOS',
+    };
+    document.getElementById('ca-sql-text').value = templates[role] || templates.custom;
+    if (!document.getElementById('ca-sql-name').value) {
+      document.getElementById('ca-sql-name').value = role;
+    }
+  });
+
   document.getElementById('ca-save-sql-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const sqlText = document.getElementById('ca-sql-text').value.trim();
@@ -4114,6 +4215,7 @@ async function openConnectorAdminModal(company, connector) {
         method: 'POST',
         body: JSON.stringify({
           name: document.getElementById('ca-sql-name').value,
+          query_role: document.getElementById('ca-sql-role').value,
           sync_interval_minutes: Number(document.getElementById('ca-sql-interval').value || 0),
           description: document.getElementById('ca-sql-desc').value,
           sql_text: sqlText,
@@ -4198,6 +4300,7 @@ async function openConnectorAdminModal(company, connector) {
     b.addEventListener('click', () => {
       const q = queries.find((x) => x.id === Number(b.dataset.sqlLoad));
       if (q) {
+        document.getElementById('ca-sql-role').value = q.query_role || 'custom';
         document.getElementById('ca-sql-name').value = q.name;
         document.getElementById('ca-sql-interval').value = String(q.sync_interval_minutes || 0);
         document.getElementById('ca-sql-desc').value = q.description || '';
@@ -4264,6 +4367,7 @@ async function renderReportsView() {
     ...(state.reportFrom ? { from: state.reportFrom } : {}),
     ...(state.reportTo ? { to: state.reportTo } : {}),
     ...(state.reportOpType ? { operation_type: state.reportOpType } : {}),
+    ...(state.reportDocCat ? { doc_category: state.reportDocCat } : {}),
     ...(state.reportNcm ? { ncm: state.reportNcm } : {}),
     ...(state.reportClassTrib ? { c_class_trib: state.reportClassTrib } : {}),
     ...(state.reportStFilter ? { st_filter: state.reportStFilter } : {}),
@@ -4359,6 +4463,14 @@ async function renderReportsView() {
             </select>
           </div>
           <div class="field">
+            <label>Categoria</label>
+            <select id="rep-doc-cat">
+              <option value="" ${!state.reportDocCat ? 'selected' : ''}>Todas (Fiscal + Cupom)</option>
+              <option value="fiscal" ${state.reportDocCat === 'fiscal' ? 'selected' : ''}>Somente Fiscal</option>
+              <option value="cupom" ${state.reportDocCat === 'cupom' ? 'selected' : ''}>Somente Cupom</option>
+            </select>
+          </div>
+          <div class="field">
             <label>NCM</label>
             <input id="rep-ncm" placeholder="Ex.: 2202" value="${esc(state.reportNcm)}" style="width:110px" />
           </div>
@@ -4381,13 +4493,17 @@ async function renderReportsView() {
       </div>
 
       <div class="tabs">
-        <button class="tab-btn ${state.reportSubTab === 'st_audit' ? 'active' : ''}" data-rtab="st_audit">Auditoria ST (Compras/Vendas)</button>
+        <button class="tab-btn ${state.reportSubTab === 'doc_category' ? 'active' : ''}" data-rtab="doc_category">Resumo Fiscal x Cupom</button>
+        <button class="tab-btn ${state.reportSubTab === 'ncm_cross' ? 'active' : ''}" data-rtab="ncm_cross">Cruzamento NCM / Grupo</button>
+        <button class="tab-btn ${state.reportSubTab === 'item_cross' ? 'active' : ''}" data-rtab="item_cross">Cruzamento Itens</button>
+        <button class="tab-btn ${state.reportSubTab === 'period_history' ? 'active' : ''}" data-rtab="period_history">Histórico 6 Anos</button>
+        <button class="tab-btn ${state.reportSubTab === 'st_audit' ? 'active' : ''}" data-rtab="st_audit">Auditoria ST</button>
         <button class="tab-btn ${state.reportSubTab === 'ncm' ? 'active' : ''}" data-rtab="ncm">NCM & Créditos</button>
         <button class="tab-btn ${state.reportSubTab === 'classtrib' ? 'active' : ''}" data-rtab="classtrib">ClassTrib, IBS & CBS</button>
         <button class="tab-btn ${state.reportSubTab === 'barcode' ? 'active' : ''}" data-rtab="barcode">Código de Barras</button>
-        <button class="tab-btn ${state.reportSubTab === 'values' ? 'active' : ''}" data-rtab="values">Ranking por Valores</button>
-        <button class="tab-btn ${state.reportSubTab === 'suppliers' ? 'active' : ''}" data-rtab="suppliers">Fornecedores / Emitentes</button>
-        <button class="tab-btn ${state.reportSubTab === 'audit' ? 'active' : ''}" data-rtab="audit">Chegada vs Alterações Fiscais</button>
+        <button class="tab-btn ${state.reportSubTab === 'values' ? 'active' : ''}" data-rtab="values">Valores</button>
+        <button class="tab-btn ${state.reportSubTab === 'suppliers' ? 'active' : ''}" data-rtab="suppliers">Fornecedores</button>
+        <button class="tab-btn ${state.reportSubTab === 'audit' ? 'active' : ''}" data-rtab="audit">Chegada vs Fiscal</button>
       </div>
 
       <div id="report-panel" style="margin-top:16px"></div>
@@ -4398,6 +4514,7 @@ async function renderReportsView() {
     state.reportFrom = document.getElementById('rep-from').value;
     state.reportTo = document.getElementById('rep-to').value;
     state.reportOpType = document.getElementById('rep-op').value;
+    state.reportDocCat = document.getElementById('rep-doc-cat').value;
     state.reportNcm = document.getElementById('rep-ncm').value;
     state.reportClassTrib = document.getElementById('rep-classtrib').value;
     state.reportStFilter = document.getElementById('rep-st').value;
@@ -4416,7 +4533,69 @@ async function renderReportsView() {
   const panel = document.getElementById('report-panel');
   const maxVal = (arr, field) => Math.max(1, ...arr.map((x) => Number(x[field] || 0)));
 
-  if (state.reportSubTab === 'st_audit') {
+  if (state.reportSubTab === 'doc_category') {
+    const rows = data.docCategorySummary || [];
+    panel.innerHTML = renderRankingTable(
+      ['Categoria', 'Qtd Documentos', 'Valor Total', 'ICMS', 'ICMS-ST', 'PIS + COFINS', 'IBS', 'CBS'],
+      rows.map((r) => [
+        `<strong>${esc(r.label)}</strong>`,
+        r.doc_count,
+        `<strong>${fmtMoney(r.total_value)}</strong>`,
+        fmtMoney(r.total_icms),
+        fmtMoney(r.total_icms_st),
+        fmtMoney(r.total_pis_cofins),
+        fmtMoney(r.total_ibs),
+        fmtMoney(r.total_cbs),
+      ])
+    );
+  } else if (state.reportSubTab === 'ncm_cross') {
+    const rows = data.ncmCrossReport || [];
+    panel.innerHTML = renderRankingTable(
+      ['Grupo (4d)', 'NCM', 'Qtd Compra', 'Valor Compras', 'Qtd Venda', 'Valor Vendas', 'Diferença (V−C)', 'ST Compra / Venda', 'IBS + CBS'],
+      rows.map((r) => [
+        `<span class="mono">${esc(r.ncm_group)}</span>`,
+        `<strong class="mono">${esc(r.ncm)}</strong>`,
+        Number(r.qtd_comprada).toFixed(2),
+        fmtMoney(r.valor_compras),
+        Number(r.qtd_vendida).toFixed(2),
+        fmtMoney(r.valor_vendas),
+        `<strong class="mono">${fmtMoney(r.saldo_valor)}</strong>`,
+        `<span class="mono">${fmtMoney(r.icms_st_compra)} / ${fmtMoney(r.icms_st_venda)}</span>`,
+        fmtMoney(Number(r.total_ibs || 0) + Number(r.total_cbs || 0)),
+      ])
+    );
+  } else if (state.reportSubTab === 'item_cross') {
+    const rows = data.itemCrossReport || [];
+    panel.innerHTML = renderRankingTable(
+      ['Cód.', 'Produto / Item', 'NCM', 'Estoque Atual', 'Qtd Compra', 'Valor Compras', 'Qtd Venda', 'Valor Vendas', 'Saldo Qtd'],
+      rows.map((r) => [
+        `<span class="mono">${esc(r.product_code)}</span>`,
+        `<strong>${esc(r.description)}</strong>`,
+        `<span class="mono">${esc(r.ncm)}</span>`,
+        `<strong>${Number(r.estoque_atual || 0).toFixed(2)}</strong>`,
+        Number(r.qtd_comprada).toFixed(2),
+        fmtMoney(r.valor_compras),
+        Number(r.qtd_vendida).toFixed(2),
+        fmtMoney(r.valor_vendas),
+        `<strong class="mono">${Number(r.saldo_qtd).toFixed(2)}</strong>`,
+      ])
+    );
+  } else if (state.reportSubTab === 'period_history') {
+    const rows = data.periodHistory || [];
+    panel.innerHTML = renderRankingTable(
+      ['Período (Mês)', 'Compra Fiscal', 'Compra Cupom', 'Total Compras', 'Venda Fiscal', 'Venda Cupom', 'Total Vendas', 'Docs'],
+      rows.map((r) => [
+        `<strong class="mono">${esc(r.period)}</strong>`,
+        fmtMoney(r.compra_fiscal),
+        fmtMoney(r.compra_cupom),
+        `<strong>${fmtMoney(r.total_compras)}</strong>`,
+        fmtMoney(r.venda_fiscal),
+        fmtMoney(r.venda_cupom),
+        `<strong>${fmtMoney(r.total_vendas)}</strong>`,
+        r.total_docs,
+      ])
+    );
+  } else if (state.reportSubTab === 'st_audit') {
     const rows = data.stAuditItems || [];
     const stBadge = (s) => {
       if (s === 'COMPRA_SEM_ST_DEVIDO') return '<span class="badge badge-divergencia">Compra s/ ST (Deveria ter ST)</span>';
@@ -4610,7 +4789,11 @@ function renderRankingTable(headers, rows) {
 function exportCurrentReportCsv(data) {
   const tab = state.reportSubTab;
   let rows = [];
-  if (tab === 'st_audit') rows = data.stAuditItems;
+  if (tab === 'doc_category') rows = data.docCategorySummary;
+  else if (tab === 'ncm_cross') rows = data.ncmCrossReport;
+  else if (tab === 'item_cross') rows = data.itemCrossReport;
+  else if (tab === 'period_history') rows = data.periodHistory;
+  else if (tab === 'st_audit') rows = data.stAuditItems;
   else if (tab === 'classtrib') rows = data.classTribSummary;
   else if (tab === 'ncm') rows = data.ncmRanking;
   else if (tab === 'barcode') rows = data.barcodeRanking;

@@ -4,7 +4,7 @@ const { query } = require('../db/pool');
 
 const ST_CSTS_SQL = `('10','010','30','030','60','060','70','070','201','202','203','500')`;
 
-function buildFilters({ companyIds, from, to, operationType, ncm, cClassTrib, stFilter }) {
+function buildFilters({ companyIds, from, to, operationType, docCategory, ncm, cClassTrib, stFilter }) {
   const params = [companyIds];
   let invClause = '';
   let itemClause = '';
@@ -24,6 +24,10 @@ function buildFilters({ companyIds, from, to, operationType, ncm, cClassTrib, st
   if (operationType && (operationType === 'entrada' || operationType === 'saida')) {
     params.push(operationType);
     invClause += ` AND i.operation_type = $${params.length}`;
+  }
+  if (docCategory && (docCategory === 'fiscal' || docCategory === 'cupom')) {
+    params.push(docCategory);
+    invClause += ` AND COALESCE(i.doc_category, 'fiscal') = $${params.length}`;
   }
   if (ncm && String(ncm).trim()) {
     params.push(`${String(ncm).trim().replace(/\D/g, '')}%`);
@@ -50,7 +54,7 @@ function buildFilters({ companyIds, from, to, operationType, ncm, cClassTrib, st
   return { params, dateClause: invClause, itemClause };
 }
 
-async function getReports({ companyIds, from, to, operationType, ncm, cClassTrib, stFilter, limit = 25 }) {
+async function getReports({ companyIds, from, to, operationType, docCategory, ncm, cClassTrib, stFilter, limit = 25 }) {
   if (!companyIds || companyIds.length === 0) {
     return {
       summary: { total_invoices: 0, total_value: 0, divergence_invoices: 0, adjusted_invoices: 0 },
@@ -59,6 +63,10 @@ async function getReports({ companyIds, from, to, operationType, ncm, cClassTrib
         vendas: { invoice_count: 0, total_value: 0, icms: 0, icms_st: 0, ipi: 0, pis: 0, cofins: 0, ibs: 0, cbs: 0 },
         saldo: { icms: 0, icms_st: 0, ipi: 0, pis: 0, cofins: 0, ibs: 0, cbs: 0 },
       },
+      docCategorySummary: [],
+      ncmCrossReport: [],
+      itemCrossReport: [],
+      periodHistory: [],
       ncmRanking: [],
       classTribSummary: [],
       stAuditItems: [],
@@ -75,6 +83,7 @@ async function getReports({ companyIds, from, to, operationType, ncm, cClassTrib
     from,
     to,
     operationType,
+    docCategory,
     ncm,
     cClassTrib,
     stFilter,
@@ -359,9 +368,103 @@ async function getReports({ companyIds, from, to, operationType, ncm, cClassTrib
     [...params, limit]
   );
 
+  const docCategoryRes = await query(
+    `SELECT
+       i.operation_type,
+       COALESCE(i.doc_category, 'fiscal') AS doc_category,
+       CASE
+         WHEN i.operation_type = 'entrada' AND COALESCE(i.doc_category, 'fiscal') = 'cupom' THEN 'Compra Cupom'
+         WHEN i.operation_type = 'entrada' THEN 'Compra Fiscal'
+         WHEN i.operation_type = 'saida' AND COALESCE(i.doc_category, 'fiscal') = 'cupom' THEN 'Venda Cupom'
+         ELSE 'Venda Fiscal'
+       END AS label,
+       COUNT(*)::int AS doc_count,
+       COALESCE(SUM(i.total_value), 0)::numeric(14,2) AS total_value,
+       COALESCE(SUM(i.total_icms), 0)::numeric(14,2) AS total_icms,
+       COALESCE(SUM(i.total_icms_st), 0)::numeric(14,2) AS total_icms_st,
+       COALESCE(SUM(i.total_pis + i.total_cofins), 0)::numeric(14,2) AS total_pis_cofins,
+       COALESCE(SUM(i.total_ibs), 0)::numeric(14,2) AS total_ibs,
+       COALESCE(SUM(i.total_cbs), 0)::numeric(14,2) AS total_cbs
+     FROM invoices i
+     WHERE i.company_id = ANY($1::int[]) ${dateClause}
+     GROUP BY i.operation_type, COALESCE(i.doc_category, 'fiscal')
+     ORDER BY i.operation_type ASC, doc_category ASC`,
+    params
+  );
+
+  const ncmCrossRes = await query(
+    `SELECT
+       LEFT(COALESCE(NULLIF(it.ncm, ''), '0000'), 4) AS ncm_group,
+       COALESCE(NULLIF(it.ncm, ''), 'SEM NCM') AS ncm,
+       COALESCE(SUM(it.quantity) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS qtd_comprada,
+       COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS valor_compras,
+       COALESCE(SUM(it.quantity) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS qtd_vendida,
+       COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS valor_vendas,
+       (COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'saida'), 0) - COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'entrada'), 0))::numeric(14,2) AS saldo_valor,
+       COALESCE(SUM(it.icms_value) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS icms_compra,
+       COALESCE(SUM(it.icms_value) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS icms_venda,
+       COALESCE(SUM(it.icms_st_value) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS icms_st_compra,
+       COALESCE(SUM(it.icms_st_value) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS icms_st_venda,
+       COALESCE(SUM(it.ibs_value), 0)::numeric(14,2) AS total_ibs,
+       COALESCE(SUM(it.cbs_value), 0)::numeric(14,2) AS total_cbs
+     FROM invoice_items it
+     JOIN invoices i ON i.id = it.invoice_id
+     WHERE i.company_id = ANY($1::int[]) ${dateClause} ${itemClause}
+     GROUP BY LEFT(COALESCE(NULLIF(it.ncm, ''), '0000'), 4), COALESCE(NULLIF(it.ncm, ''), 'SEM NCM')
+     ORDER BY (COALESCE(SUM(it.total_value), 0)) DESC
+     LIMIT $${limitParamIdx}`,
+    [...params, limit]
+  );
+
+  const itemCrossRes = await query(
+    `SELECT
+       COALESCE(NULLIF(MAX(it.product_code), ''), '-') AS product_code,
+       it.description,
+       COALESCE(NULLIF(MAX(it.ncm), ''), 'SEM NCM') AS ncm,
+       COALESCE(MAX(ep.stock_qty), 0)::numeric(14,2) AS estoque_atual,
+       COALESCE(SUM(it.quantity) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS qtd_comprada,
+       COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS valor_compras,
+       COALESCE(SUM(it.quantity) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS qtd_vendida,
+       COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS valor_vendas,
+       (COALESCE(SUM(it.quantity) FILTER (WHERE i.operation_type = 'entrada'), 0) - COALESCE(SUM(it.quantity) FILTER (WHERE i.operation_type = 'saida'), 0))::numeric(14,2) AS saldo_qtd,
+       COALESCE(SUM(it.icms_st_value), 0)::numeric(14,2) AS total_icms_st
+     FROM invoice_items it
+     JOIN invoices i ON i.id = it.invoice_id
+     LEFT JOIN company_erp_products ep
+       ON ep.company_id = i.company_id
+      AND (ep.erp_code = it.product_code OR LOWER(ep.description) = LOWER(it.description))
+     WHERE i.company_id = ANY($1::int[]) ${dateClause} ${itemClause}
+     GROUP BY it.description
+     ORDER BY (COALESCE(SUM(it.total_value), 0)) DESC
+     LIMIT $${limitParamIdx}`,
+    [...params, limit]
+  );
+
+  const periodHistoryRes = await query(
+    `SELECT
+       TO_CHAR(i.issued_at, 'YYYY-MM') AS period,
+       COALESCE(SUM(i.total_value) FILTER (WHERE i.operation_type = 'entrada' AND COALESCE(i.doc_category, 'fiscal') = 'fiscal'), 0)::numeric(14,2) AS compra_fiscal,
+       COALESCE(SUM(i.total_value) FILTER (WHERE i.operation_type = 'entrada' AND COALESCE(i.doc_category, 'fiscal') = 'cupom'), 0)::numeric(14,2) AS compra_cupom,
+       COALESCE(SUM(i.total_value) FILTER (WHERE i.operation_type = 'saida' AND COALESCE(i.doc_category, 'fiscal') = 'fiscal'), 0)::numeric(14,2) AS venda_fiscal,
+       COALESCE(SUM(i.total_value) FILTER (WHERE i.operation_type = 'saida' AND COALESCE(i.doc_category, 'fiscal') = 'cupom'), 0)::numeric(14,2) AS venda_cupom,
+       COALESCE(SUM(i.total_value) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS total_compras,
+       COALESCE(SUM(i.total_value) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS total_vendas,
+       COUNT(*)::int AS total_docs
+     FROM invoices i
+     WHERE i.company_id = ANY($1::int[]) ${dateClause}
+     GROUP BY TO_CHAR(i.issued_at, 'YYYY-MM')
+     ORDER BY period DESC
+     LIMIT 72`,
+    params
+  );
+
   return {
     summary: summaryRes.rows[0],
     taxBalances,
+    docCategorySummary: docCategoryRes.rows,
+    ncmCrossReport: ncmCrossRes.rows,
+    itemCrossReport: itemCrossRes.rows,
+    periodHistory: periodHistoryRes.rows,
     ncmRanking: ncmRes.rows,
     classTribSummary: classTribRes.rows,
     stAuditItems: stAuditRes.rows,

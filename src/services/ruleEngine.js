@@ -33,6 +33,7 @@ function evaluateBusinessRules(rules, invoiceData, items, options = {}) {
 
   for (const rule of rules) {
     if (!rule.active) continue;
+    if (rule.applies_to && rule.applies_to !== 'all' && rule.applies_to !== operationType) continue;
     const cfg = rule.config || {};
     const severity = rule.severity || 'divergence';
 

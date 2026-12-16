@@ -301,9 +301,9 @@ async function generateSqlWithOllama(question) {
   const schemaPrompt = `Você é um especialista em PostgreSQL e contabilidade fiscal brasileira.
 Gere APENAS uma consulta SQL SELECT (sem explicações) para responder à pergunta do contador.
 Tabelas disponíveis:
-- invoices i (id, company_id, nfe_number, issued_at, operation_type ['entrada'|'saida'], supplier_name, total_value, total_icms, total_icms_st, total_ipi, total_pis, total_cofins, total_ibs, total_cbs, status)
-- invoice_items it (invoice_id, company_id, description, ncm, cfop, cst_csosn, c_class_trib, quantity, total_value, icms_value, icms_st_value, pis_value, cofins_value, ibs_value, cbs_value)
-- company_erp_products p (company_id, erp_code, ean_gtin, description, ncm, cest, cst_csosn, c_class_trib, sale_price)
+- invoices i (id, company_id, nfe_number, issued_at, operation_type ['entrada'|'saida'], doc_category ['fiscal'|'cupom'], supplier_name, total_value, total_icms, total_icms_st, total_ipi, total_pis, total_cofins, total_ibs, total_cbs, status)
+- invoice_items it (invoice_id, company_id, product_code, description, ncm, cfop, cst_csosn, c_class_trib, quantity, total_value, icms_value, icms_st_value, pis_value, cofins_value, ibs_value, cbs_value)
+- company_erp_products p (company_id, erp_code, ean_gtin, description, ncm, cest, cst_csosn, c_class_trib, sale_price, cost_price, stock_qty)
 - company_ncm_catalog c (company_id, ncm, cest, c_class_trib, st_purchase_expected, st_sale_expected, ibs_rate, cbs_rate)
 
 Regras obrigatórias:
