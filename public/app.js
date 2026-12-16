@@ -5490,7 +5490,7 @@ async function openAiSettingsModal(status) {
   const cloudWrap = document.getElementById('ais-cloud-fields');
   const defaultModels = {
     ollama: 'qwen2.5:3b',
-    google: 'gemini-2.5-flash',
+    google: 'gemini-3.5-flash-lite',
     anthropic: 'claude-sonnet-4-20250514',
     deepseek: 'deepseek-chat',
     openai: 'gpt-4o-mini',

@@ -471,14 +471,19 @@ test('AI report PDF generator produces valid PDF bytes', () => {
 test('AI assistant filters negative/zero stock accurately in snapshots and follow-ups', () => {
   const { applyQuestionFilters } = require('../src/services/aiAssistantService');
   const sample = [
-    { CODIGO: '016060', DESCRICAO: 'PARAFUSO PONTO AGULHA', QTD_ESTOQUE: 19000 },
-    { CODIGO: '004822', DESCRICAO: 'PARAFUSO AUTO BROCANTE', QTD_ESTOQUE: 0 },
-    { CODIGO: '015830', DESCRICAO: 'PARAFUSO AUTO BROCANTE AGULHA', QTD_ESTOQUE: -200 },
+    { CODIGO: '016060', DESCRICAO: 'PARAFUSO PONTO AGULHA', QTD_ESTOQUE: '19000,00' },
+    { CODIGO: '004822', DESCRICAO: 'PARAFUSO AUTO BROCANTE', QTD_ESTOQUE: '0,00' },
+    { CODIGO: '015830', DESCRICAO: 'PARAFUSO AUTO BROCANTE AGULHA', QTD_ESTOQUE: '-200,00' },
+    { CODIGO: '019999', DESCRICAO: 'TELHA FIBROCIMENTO 6MM', QTD_ESTOQUE: '-15,00' },
   ];
 
   const neg = applyQuestionFilters(sample, 'qual parafuso agulha está com estoque negativo?');
   assert.equal(neg.length, 1);
   assert.equal(neg[0].CODIGO, '015830');
+
+  const telhasNeg = applyQuestionFilters(sample, 'na lista de produtos quais telhas estão com estoque negativo?');
+  assert.equal(telhasNeg.length, 1);
+  assert.equal(telhasNeg[0].CODIGO, '019999');
 
   const zero = applyQuestionFilters(sample, 'quais desses estão com estoque zerado?');
   assert.equal(zero.length, 1);

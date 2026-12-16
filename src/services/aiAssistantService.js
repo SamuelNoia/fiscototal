@@ -350,36 +350,13 @@ async function runDeterministicQuery(question, companyIds) {
     };
   }
 
-  // 5. Products / Sales by product (searches both invoice_items AND company_erp_products)
-  if (/\b(produto|produtos|vendid|venda|vendas|item|itens)\b/i.test(lower)) {
+  // 5. Products / Sales by product using PostgreSQL Full-Text Search ('portuguese') + fallback
+  if (/\b(produto|produtos|vendid|venda|vendas|item|itens|estoque|telha|parafuso|vergalh)\b/i.test(lower)) {
     const quoted = q.match(/["']([^"']+)["']/);
-    let term = quoted ? quoted[1].trim() : '';
-    if (!term) {
-      const words = lower
-        .replace(/[?!.,;:]/g, ' ')
-        .split(/\s+/)
-        .filter(
-          (w) =>
-            w.length >= 3 &&
-            ![
-              'quais', 'qual', 'que', 'sao', 'são', 'produto', 'produtos', 'item', 'itens',
-              'venda', 'vendas', 'vendido', 'vendidos', 'compra', 'compras', 'comprado',
-              'comprados', 'com', 'sem', 'por', 'para', 'dos', 'das', 'nos', 'nas', 'mais',
-              'menos', 'mostre', 'liste', 'listar', 'buscar', 'todos', 'todas', 'tem',
-            ].includes(w)
-        );
-      if (words.length > 0) term = words[words.length - 1];
-    }
+    const kws = extractSearchKeywords(q);
+    const ftsQuery = quoted ? quoted[1].trim() : kws.join(' ');
 
-    const norm = (col) => `translate(lower(${col}), 'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc')`;
-    const normTerm = term
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/oes$/i, 'ao')
-      .replace(/s$/i, '');
-
-    if (term) {
+    if (ftsQuery) {
       const sql = `
         SELECT
           'NF-e' AS origem,
@@ -389,10 +366,12 @@ async function runDeterministicQuery(question, companyIds) {
           i.operation_type AS operacao,
           COALESCE(SUM(it.quantity), 0)::numeric(14,2) AS quantidade,
           COALESCE(SUM(it.total_value), 0)::numeric(14,2) AS valor_total,
-          COALESCE(SUM(it.icms_st_value), 0)::numeric(14,2) AS icms_st
+          COALESCE(SUM(it.icms_st_value), 0)::numeric(14,2) AS icms_st,
+          MAX(ts_rank(to_tsvector('portuguese', COALESCE(it.description, '') || ' ' || COALESCE(it.product_code, '') || ' ' || COALESCE(it.ncm, '') || ' ' || COALESCE(it.ean_gtin, '')), plainto_tsquery('portuguese', $2))) AS rank
         FROM invoice_items it
         JOIN invoices i ON i.id = it.invoice_id
-        WHERE i.company_id = ANY($1::int[]) AND ${norm('it.description')} LIKE $2
+        WHERE i.company_id = ANY($1::int[])
+          AND to_tsvector('portuguese', COALESCE(it.description, '') || ' ' || COALESCE(it.product_code, '') || ' ' || COALESCE(it.ncm, '') || ' ' || COALESCE(it.ean_gtin, '')) @@ plainto_tsquery('portuguese', $2)
         GROUP BY it.description, it.ncm, it.cst_csosn, i.operation_type
         UNION ALL
         SELECT
@@ -401,45 +380,25 @@ async function runDeterministicQuery(question, companyIds) {
           p.ncm,
           p.cst_csosn,
           'catalogo' AS operacao,
-          1::numeric(14,2) AS quantidade,
+          COALESCE(p.stock_qty, 0)::numeric(14,2) AS quantidade,
           COALESCE(p.sale_price, 0)::numeric(14,2) AS valor_total,
-          0::numeric(14,2) AS icms_st
+          0::numeric(14,2) AS icms_st,
+          ts_rank(to_tsvector('portuguese', COALESCE(p.description, '') || ' ' || COALESCE(p.erp_code, '') || ' ' || COALESCE(p.ncm, '') || ' ' || COALESCE(p.ean_gtin, '')), plainto_tsquery('portuguese', $2)) AS rank
         FROM company_erp_products p
-        WHERE p.company_id = ANY($1::int[]) AND ${norm('p.description')} LIKE $2
-        ORDER BY valor_total DESC
-        LIMIT 100`;
-      const r = await query(sql, [companyIds, `%${normTerm}%`]);
-      return {
-        matched: true,
-        title: `Produtos encontrados para "${term}" (NF-es + Cadastro ERP)`,
-        sql: sql.trim(),
-        rows: r.rows,
-      };
+        WHERE p.company_id = ANY($1::int[])
+          AND to_tsvector('portuguese', COALESCE(p.description, '') || ' ' || COALESCE(p.erp_code, '') || ' ' || COALESCE(p.ncm, '') || ' ' || COALESCE(p.ean_gtin, '')) @@ plainto_tsquery('portuguese', $2)
+        ORDER BY rank DESC, valor_total DESC
+        LIMIT 150`;
+      const r = await query(sql, [companyIds, ftsQuery]);
+      if (r.rows.length > 0) {
+        return {
+          matched: true,
+          title: `Busca Full-Text para "${ftsQuery}" (NF-es + Cadastro ERP)`,
+          sql: sql.trim(),
+          rows: r.rows.map(({ rank, ...rest }) => rest),
+        };
+      }
     }
-
-    const sql = `
-      SELECT
-        it.description AS produto,
-        it.ncm,
-        it.cst_csosn,
-        COALESCE(SUM(it.quantity) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS qtd_comprada,
-        COALESCE(SUM(it.quantity) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS qtd_vendida,
-        COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'entrada'), 0)::numeric(14,2) AS valor_compras,
-        COALESCE(SUM(it.total_value) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS valor_vendas,
-        COALESCE(SUM(it.icms_st_value), 0)::numeric(14,2) AS icms_st
-      FROM invoice_items it
-      JOIN invoices i ON i.id = it.invoice_id
-      WHERE i.company_id = ANY($1::int[])
-      GROUP BY it.description, it.ncm, it.cst_csosn
-      ORDER BY valor_vendas DESC, valor_compras DESC
-      LIMIT 50`;
-    const r = await query(sql, [companyIds]);
-    return {
-      matched: true,
-      title: 'Top Produtos (Compras x Vendas)',
-      sql: sql.trim(),
-      rows: r.rows,
-    };
   }
 
   return { matched: false };
@@ -465,6 +424,39 @@ Pergunta: ${question}`;
   return validateSafeSelectSql(raw);
 }
 
+function parseBrNumber(val) {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  let s = String(val ?? '').trim();
+  if (!s) return 0;
+  s = s.replace(/R\$\s*/gi, '').replace(/\s+/g, '');
+  // If Brazilian format like 1.234,56 or -200,00 -> remove thousand dots, replace comma with dot
+  if (s.includes(',')) {
+    s = s.replace(/\./g, '').replace(',', '.');
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function extractSearchKeywords(question) {
+  const qNorm = String(question || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  const stopWords = new Set([
+    'quais', 'qual', 'que', 'sao', 'esta', 'estao', 'produto', 'produtos', 'item', 'itens',
+    'venda', 'vendas', 'vendido', 'vendidos', 'compra', 'compras', 'comprado', 'comprados',
+    'com', 'sem', 'por', 'para', 'dos', 'das', 'nos', 'nas', 'mais', 'menos', 'mostre',
+    'liste', 'listar', 'lista', 'buscar', 'todos', 'todas', 'tem', 'nesse', 'neste', 'mes',
+    'empresa', 'dados', 'tabela', 'comparativo', 'estoque', 'negativo', 'negativos',
+    'zerado', 'zerados', 'positivo', 'positivos', 'nja', 'na', 'no', 'do', 'da', 'de', 'em',
+  ]);
+  return qNorm
+    .replace(/[?!.,;:'"]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !stopWords.has(w))
+    .map((w) => (w.length >= 5 ? w.replace(/oes$/i, 'ao').replace(/s$/i, '') : w));
+}
+
 function applyQuestionFilters(rows, question) {
   if (!Array.isArray(rows) || rows.length === 0) return rows;
   const qNorm = String(question || '')
@@ -473,6 +465,24 @@ function applyQuestionFilters(rows, question) {
     .replace(/[\u0300-\u036f]/g, '');
 
   let filtered = rows;
+
+  const keywords = extractSearchKeywords(question);
+  if (keywords.length > 0 && filtered.length > 0) {
+    const normalizeStr = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+    const kwFiltered = filtered.filter((row) => {
+      const rowText = normalizeStr(Object.values(row).join(' '));
+      return keywords.some((kw) => rowText.includes(kw));
+    });
+    if (kwFiltered.length > 0 || !/\b(todos|todas|lista completa|resumo)\b/i.test(qNorm)) {
+      filtered = kwFiltered;
+    }
+  }
+
+  if (filtered.length === 0) return filtered;
 
   const findStockCol = (row) => {
     const keys = Object.keys(row || {});
@@ -484,13 +494,13 @@ function applyQuestionFilters(rows, question) {
 
   if (/\b(estoque\s+negativo|negativo|negativos)\b/i.test(qNorm)) {
     const col = findStockCol(filtered[0]);
-    if (col) filtered = filtered.filter((r) => Number(r[col] || 0) < 0);
+    if (col) filtered = filtered.filter((r) => parseBrNumber(r[col]) < 0);
   } else if (/\b(estoque\s+zerado|zerado|zerados|sem\s+estoque)\b/i.test(qNorm)) {
     const col = findStockCol(filtered[0]);
-    if (col) filtered = filtered.filter((r) => Number(r[col] || 0) === 0);
+    if (col) filtered = filtered.filter((r) => parseBrNumber(r[col]) === 0);
   } else if (/\b(com\s+estoque|estoque\s+positivo|positivo|positivos)\b/i.test(qNorm)) {
     const col = findStockCol(filtered[0]);
-    if (col) filtered = filtered.filter((r) => Number(r[col] || 0) > 0);
+    if (col) filtered = filtered.filter((r) => parseBrNumber(r[col]) > 0);
   }
 
   return filtered;
@@ -736,7 +746,8 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
             sqlText: agentSql,
           });
           sqlUsed = agentExec.sql;
-          rows = Array.isArray(agentExec.result.rows) ? agentExec.result.rows : [];
+          const rawAgentRows = Array.isArray(agentExec.result.rows) ? agentExec.result.rows : [];
+          rows = applyQuestionFilters(rawAgentRows, question);
           sourceLabel = `Agente Local (${onlineConn.name} - ${onlineConn.erp_type})`;
           title = `Consulta direta no ERP (${onlineConn.razao_social})`;
         } catch (agentErr) {

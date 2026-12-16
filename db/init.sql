@@ -397,6 +397,8 @@ ALTER TABLE company_erp_products ADD COLUMN IF NOT EXISTS stock_qty NUMERIC(14, 
 ALTER TABLE company_erp_products ADD COLUMN IF NOT EXISTS active_flag VARCHAR(10) DEFAULT 'S';
 CREATE INDEX IF NOT EXISTS idx_cqs_company ON connector_query_snapshots(company_id);
 CREATE INDEX IF NOT EXISTS idx_invoices_op_cat ON invoices(company_id, operation_type, doc_category, issued_at DESC);
+CREATE INDEX IF NOT EXISTS idx_fts_erp_products ON company_erp_products USING GIN (to_tsvector('portuguese', COALESCE(description, '') || ' ' || COALESCE(erp_code, '') || ' ' || COALESCE(ncm, '') || ' ' || COALESCE(ean_gtin, '')));
+CREATE INDEX IF NOT EXISTS idx_fts_invoice_items ON invoice_items USING GIN (to_tsvector('portuguese', COALESCE(description, '') || ' ' || COALESCE(product_code, '') || ' ' || COALESCE(ncm, '') || ' ' || COALESCE(ean_gtin, '')));
 
 CREATE TABLE IF NOT EXISTS system_settings (
   key VARCHAR(80) PRIMARY KEY,
