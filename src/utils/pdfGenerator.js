@@ -501,77 +501,130 @@ function generateDanfePdf({ invoice, company, items, xmlDetails }) {
 }
 
 function generateAiReportPdf({ title = 'Relatório Chat IA Contábil - FiscoTotal', question = '', answer = '', columns = [], rows = [] }) {
-  const pageW = 595.28;
-  const pageH = 841.89;
-  const margin = 32;
+  const showCols = Array.isArray(rows) && rows.length > 0
+    ? (Array.isArray(columns) && columns.length > 0 ? columns : Object.keys(rows[0])).slice(0, 12)
+    : [];
+  const landscape = showCols.length > 5;
+  const pageW = landscape ? 841.89 : 595.28;
+  const pageH = landscape ? 595.28 : 841.89;
+  const margin = 28;
+  const usableW = pageW - margin * 2;
+  const maxWrapChars = landscape ? 135 : 92;
+
   const pages = [];
   let cmds = [];
-  let y = pageH - 40;
+  let y = pageH - 36;
+
+  const drawRect = (x, yy, w, h, fillRgb, strokeRgb = null) => {
+    cmds.push('q');
+    if (fillRgb) cmds.push(`${fillRgb} rg`);
+    if (strokeRgb) cmds.push(`${strokeRgb} RG 0.4 w`);
+    cmds.push(`${x.toFixed(2)} ${yy.toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re ${fillRgb && strokeRgb ? 'B' : fillRgb ? 'f' : 'S'}`);
+    cmds.push('Q');
+  };
+
+  const drawText = (x, yy, text, size = 9, bold = false, rgb = '0.1 0.12 0.16') => {
+    const font = bold ? 'F2' : 'F1';
+    cmds.push(`BT /${font} ${size} Tf ${rgb} rg ${x.toFixed(2)} ${yy.toFixed(2)} Td (${toWinAnsi(text)}) Tj ET`);
+  };
 
   const newPage = () => {
     if (cmds.length > 0) pages.push(cmds.join('\n'));
     cmds = [];
-    y = pageH - 40;
+    y = pageH - 36;
   };
 
-  const drawText = (x, yy, text, size = 9, bold = false) => {
-    const font = bold ? 'F2' : 'F1';
-    cmds.push(`BT /${font} ${size} Tf ${x.toFixed(2)} ${yy.toFixed(2)} Td (${toWinAnsi(text)}) Tj ET`);
-  };
-
-  drawText(margin, y, title, 13, true);
-  y -= 16;
-  drawText(margin, y, `Gerado em: ${new Date().toLocaleString('pt-BR')}`, 8, false);
-  y -= 18;
+  // Top Header Bar
+  drawRect(margin, y - 22, usableW, 28, '0.11 0.22 0.42');
+  drawText(margin + 10, y - 12, title, 12, true, '1 1 1');
+  drawText(pageW - margin - 145, y - 12, `Gerado: ${new Date().toLocaleString('pt-BR')}`, 7.5, false, '0.85 0.90 0.98');
+  y -= 38;
 
   if (question) {
-    drawText(margin, y, 'Pergunta do Contador:', 9.5, true);
+    drawText(margin, y, 'Pergunta do Contador:', 9.5, true, '0.11 0.22 0.42');
     y -= 13;
-    for (const line of wrapText(question, 95)) {
+    for (const line of wrapText(question, maxWrapChars)) {
       if (y < 45) newPage();
-      drawText(margin, y, line, 9, false);
+      drawText(margin + 4, y, line, 9, false);
       y -= 12;
     }
     y -= 6;
   }
 
   if (answer) {
-    drawText(margin, y, 'Analise / Resumo:', 9.5, true);
+    if (y < 70) newPage();
+    drawText(margin, y, 'Análise / Resumo:', 9.5, true, '0.11 0.22 0.42');
     y -= 13;
     const paragraphs = String(answer).replace(/\*\*/g, '').split(/\r?\n/);
     for (const p of paragraphs) {
-      const wrapped = p.trim() ? wrapText(p, 95) : [''];
+      const wrapped = p.trim() ? wrapText(p, maxWrapChars) : [''];
       for (const line of wrapped) {
         if (y < 45) newPage();
-        if (line) drawText(margin, y, line, 8.8, false);
+        if (line) drawText(margin + 4, y, line, 8.6, false);
         y -= 11.5;
       }
     }
-    y -= 8;
+    y -= 10;
   }
 
-  if (Array.isArray(rows) && rows.length > 0) {
-    const cols = Array.isArray(columns) && columns.length > 0 ? columns : Object.keys(rows[0]);
-    const showCols = cols.slice(0, 7);
-    if (y < 70) newPage();
-    drawText(margin, y, `Dados Retornados (${rows.length} registros):`, 9.5, true);
-    y -= 14;
-    const colW = (pageW - margin * 2) / Math.max(1, showCols.length);
-    const drawRow = (vals, bold = false) => {
-      if (y < 40) newPage();
-      vals.forEach((v, idx) => {
-        const s = String(v ?? '').slice(0, Math.max(8, Math.floor(colW / 5)));
-        drawText(margin + idx * colW, y, s, 7.5, bold);
+  if (Array.isArray(rows) && rows.length > 0 && showCols.length > 0) {
+    if (y < 85) newPage();
+    drawText(margin, y, `Dados Retornados (${rows.length} registro${rows.length === 1 ? '' : 's'}):`, 9.5, true, '0.11 0.22 0.42');
+    y -= 10;
+
+    // Proportional column widths based on content length
+    const sampleRows = rows.slice(0, 80);
+    const weights = showCols.map((c) => {
+      let maxLen = String(c).length;
+      for (const r of sampleRows) {
+        const len = String(r[c] ?? '').length;
+        if (len > maxLen) maxLen = len;
+      }
+      return Math.min(48, Math.max(5, maxLen));
+    });
+    const totalW = weights.reduce((a, b) => a + b, 0) || 1;
+    const colWidths = weights.map((w) => (w / totalW) * usableW);
+
+    const rowH = 15;
+    const drawTableHeader = () => {
+      if (y - rowH < 36) newPage();
+      drawRect(margin, y - rowH, usableW, rowH, '0.15 0.25 0.42');
+      let cx = margin;
+      showCols.forEach((c, idx) => {
+        const w = colWidths[idx];
+        const maxChars = Math.max(4, Math.floor((w - 6) / 4.3));
+        drawText(cx + 3, y - 10.5, truncate(String(c), maxChars), 7.4, true, '1 1 1');
+        cx += w;
       });
-      y -= 11;
+      y -= rowH;
     };
-    drawRow(showCols, true);
-    for (const r of rows.slice(0, 300)) {
-      drawRow(showCols.map((c) => r[c] ?? ''), false);
-    }
+
+    drawTableHeader();
+    rows.slice(0, 400).forEach((r, rIdx) => {
+      if (y - rowH < 36) {
+        newPage();
+        drawTableHeader();
+      }
+      const bg = rIdx % 2 === 1 ? '0.96 0.97 0.99' : '1 1 1';
+      drawRect(margin, y - rowH, usableW, rowH, bg, '0.84 0.87 0.92');
+      let cx = margin;
+      showCols.forEach((c, idx) => {
+        const w = colWidths[idx];
+        const maxChars = Math.max(4, Math.floor((w - 6) / 4.2));
+        drawText(cx + 3, y - 10.5, truncate(String(r[c] ?? ''), maxChars), 7.3, false, '0.12 0.14 0.18');
+        cx += w;
+      });
+      y -= rowH;
+    });
   }
 
   if (cmds.length > 0) pages.push(cmds.join('\n'));
+
+  // Add footer page numbers
+  const totalPages = pages.length;
+  for (let p = 0; p < totalPages; p += 1) {
+    pages[p] += `\nBT /F1 7.5 Tf 0.45 0.5 0.58 rg ${margin.toFixed(2)} 16.00 Td (${toWinAnsi(`FiscoTotal • Página ${p + 1} de ${totalPages}`)}) Tj ET`;
+  }
 
   const objects = [];
   const addObj = (body) => {

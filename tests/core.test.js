@@ -467,3 +467,20 @@ test('AI report PDF generator produces valid PDF bytes', () => {
   assert.equal(Buffer.isBuffer(buf), true);
   assert.equal(buf.slice(0, 8).toString('latin1'), '%PDF-1.4');
 });
+
+test('AI assistant filters negative/zero stock accurately in snapshots and follow-ups', () => {
+  const { applyQuestionFilters } = require('../src/services/aiAssistantService');
+  const sample = [
+    { CODIGO: '016060', DESCRICAO: 'PARAFUSO PONTO AGULHA', QTD_ESTOQUE: 19000 },
+    { CODIGO: '004822', DESCRICAO: 'PARAFUSO AUTO BROCANTE', QTD_ESTOQUE: 0 },
+    { CODIGO: '015830', DESCRICAO: 'PARAFUSO AUTO BROCANTE AGULHA', QTD_ESTOQUE: -200 },
+  ];
+
+  const neg = applyQuestionFilters(sample, 'qual parafuso agulha está com estoque negativo?');
+  assert.equal(neg.length, 1);
+  assert.equal(neg[0].CODIGO, '015830');
+
+  const zero = applyQuestionFilters(sample, 'quais desses estão com estoque zerado?');
+  assert.equal(zero.length, 1);
+  assert.equal(zero[0].CODIGO, '004822');
+});

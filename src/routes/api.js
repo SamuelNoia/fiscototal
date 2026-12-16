@@ -1873,7 +1873,8 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
         return sendJson(res, 400, { error: 'Digite uma pergunta para o assistente contábil.' });
       }
       const companyIds = await resolveScopedCompanyIds(user, body.company_id || 'all');
-      const reply = await askAccountingAssistant({ question, companyIds });
+      const history = Array.isArray(body.history) ? body.history.slice(-6) : [];
+      const reply = await askAccountingAssistant({ question, companyIds, history });
       return sendJson(res, 200, reply);
     }
 

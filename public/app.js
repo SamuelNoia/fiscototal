@@ -5216,6 +5216,7 @@ async function renderAiChatView() {
           <span class="muted-sm">Leitura segura no PostgreSQL</span>
         </div>
         <div class="row-gap">
+          <button id="ai-clear-btn" class="btn btn-ghost btn-sm" title="Iniciar nova conversa">Limpar Conversa</button>
           ${
             status.ollamaOnline && !status.modelInstalled && isAdmin && status.provider === 'ollama'
               ? `<button id="ai-pull-btn" class="btn btn-warning btn-sm">Baixar Modelo ${esc(status.model)} (1ª vez)</button>`
@@ -5304,6 +5305,11 @@ async function renderAiChatView() {
     });
   }
 
+  document.getElementById('ai-clear-btn').addEventListener('click', () => {
+    state.aiChatHistory = [];
+    renderAiChatView();
+  });
+
   const cfgBtn = document.getElementById('ai-cfg-btn');
   if (cfgBtn) {
     cfgBtn.addEventListener('click', () => openAiSettingsModal(status));
@@ -5376,9 +5382,15 @@ async function renderAiChatView() {
     sendBtn.textContent = 'Analisando...';
 
     try {
+      const historyToSend = state.aiChatHistory.slice(-6, -1).map((m) => ({
+        role: m.role,
+        text: m.text,
+        sql: m.sql || null,
+        rows: Array.isArray(m.rows) ? m.rows.slice(0, 150) : [],
+      }));
       const res = await api('/api/ai/chat', {
         method: 'POST',
-        body: JSON.stringify({ question, company_id: state.selectedCompanyId }),
+        body: JSON.stringify({ question, company_id: state.selectedCompanyId, history: historyToSend }),
       });
       state.aiChatHistory.push({
         role: 'assistant',

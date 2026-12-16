@@ -465,6 +465,37 @@ Pergunta: ${question}`;
   return validateSafeSelectSql(raw);
 }
 
+function applyQuestionFilters(rows, question) {
+  if (!Array.isArray(rows) || rows.length === 0) return rows;
+  const qNorm = String(question || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  let filtered = rows;
+
+  const findStockCol = (row) => {
+    const keys = Object.keys(row || {});
+    return (
+      keys.find((k) => /estoque|estdisponivel|qtd_estoque|stock_qty|saldo_qtd/i.test(k)) ||
+      keys.find((k) => /qtd|quantidade/i.test(k))
+    );
+  };
+
+  if (/\b(estoque\s+negativo|negativo|negativos)\b/i.test(qNorm)) {
+    const col = findStockCol(filtered[0]);
+    if (col) filtered = filtered.filter((r) => Number(r[col] || 0) < 0);
+  } else if (/\b(estoque\s+zerado|zerado|zerados|sem\s+estoque)\b/i.test(qNorm)) {
+    const col = findStockCol(filtered[0]);
+    if (col) filtered = filtered.filter((r) => Number(r[col] || 0) === 0);
+  } else if (/\b(com\s+estoque|estoque\s+positivo|positivo|positivos)\b/i.test(qNorm)) {
+    const col = findStockCol(filtered[0]);
+    if (col) filtered = filtered.filter((r) => Number(r[col] || 0) > 0);
+  }
+
+  return filtered;
+}
+
 async function searchCachedSnapshots(question, companyIds) {
   const snapRes = await query(
     `SELECT dataset_name, columns, rows, row_count, collected_at
@@ -501,16 +532,17 @@ async function searchCachedSnapshots(question, companyIds) {
     if (snapRows.length === 0) continue;
 
     if (keywords.length > 0) {
-      const filtered = snapRows.filter((row) => {
+      let filtered = snapRows.filter((row) => {
         const rowText = normalizeStr(Object.values(row).join(' '));
         return keywords.some((kw) => rowText.includes(kw));
       });
+      filtered = applyQuestionFilters(filtered, question);
       if (filtered.length > 0) {
         return {
           matched: true,
           title: `Dados de "${snap.dataset_name}" (coletado em ${new Date(snap.collected_at).toLocaleString('pt-BR')})`,
           sql: `-- Snapshot sincronizado no FiscoTotal: ${snap.dataset_name} (${snap.row_count} linhas totais)`,
-          rows: filtered.slice(0, 100),
+          rows: filtered.slice(0, 150),
           sourceLabel: `Snapshot SQL (${snap.dataset_name})`,
         };
       }
@@ -521,12 +553,12 @@ async function searchCachedSnapshots(question, companyIds) {
   for (const snap of snapRes.rows) {
     const dsNorm = normalizeStr(snap.dataset_name);
     if (dsNorm && (qNorm.includes(dsNorm) || dsNorm.split(/\s+/).some((w) => w.length >= 4 && qNorm.includes(w)))) {
-      const snapRows = Array.isArray(snap.rows) ? snap.rows : [];
+      const snapRows = applyQuestionFilters(Array.isArray(snap.rows) ? snap.rows : [], question);
       return {
         matched: true,
         title: `Dataset "${snap.dataset_name}" (coletado em ${new Date(snap.collected_at).toLocaleString('pt-BR')})`,
         sql: `-- Snapshot sincronizado no FiscoTotal: ${snap.dataset_name} (${snap.row_count} linhas totais)`,
-        rows: snapRows.slice(0, 100),
+        rows: snapRows.slice(0, 150),
         sourceLabel: `Snapshot SQL (${snap.dataset_name})`,
       };
     }
@@ -602,7 +634,7 @@ Pergunta: ${question}`;
   return stripSqlFences(raw);
 }
 
-async function askAccountingAssistant({ question, companyIds }) {
+async function askAccountingAssistant({ question, companyIds, history = [] }) {
   if (!companyIds || companyIds.length === 0) {
     return {
       answer: 'Nenhuma empresa selecionada ou acessível para consulta.',
@@ -615,18 +647,44 @@ async function askAccountingAssistant({ question, companyIds }) {
 
   const ollama = await getOllamaStatus();
   const forceAgent = /\b(no erp|no eco|no agente|no firebird|no mysql|banco do cliente|banco local)\b/i.test(question);
+  const isFollowUp =
+    Array.isArray(history) &&
+    history.length > 0 &&
+    /\b(desses|destes|deles|delas|anterior|acima|filtre|filtrar|ordene|ordenar|negativo|zerado|positivo|maior|menor|resuma|explique|quantos|qual deles|quais deles)\b/i.test(
+      question.toLowerCase()
+    );
 
-  let det = forceAgent ? { matched: false } : await runDeterministicQuery(question, companyIds);
-  let sqlUsed = det.matched ? det.sql : null;
-  let rows = det.matched ? det.rows : [];
-  let title = det.matched ? det.title : 'Consulta Contábil';
+  let det = { matched: false };
+  let sqlUsed = null;
+  let rows = [];
+  let title = 'Consulta Contábil';
   let sourceLabel = 'PostgreSQL FiscoTotal';
 
-  if (!det.matched && !forceAgent && ollama.online && ollama.modelInstalled) {
+  // 0. Conversational follow-up on previous result rows
+  if (isFollowUp && !forceAgent) {
+    const lastWithRows = [...history].reverse().find((m) => m.role === 'assistant' && Array.isArray(m.rows) && m.rows.length > 0);
+    if (lastWithRows) {
+      rows = applyQuestionFilters(lastWithRows.rows, question);
+      sqlUsed = lastWithRows.sql || '-- Continuação da conversa anterior';
+      title = 'Acompanhamento da consulta anterior';
+      sourceLabel = 'Contexto da Conversa';
+    }
+  }
+
+  if (rows.length === 0 && !forceAgent) {
+    det = await runDeterministicQuery(question, companyIds);
+    if (det.matched) {
+      sqlUsed = det.sql;
+      rows = applyQuestionFilters(det.rows, question);
+      title = det.title;
+    }
+  }
+
+  if (!det.matched && rows.length === 0 && !forceAgent && ollama.online && ollama.modelInstalled) {
     try {
       sqlUsed = await generateSqlWithOllama(question);
       const r = await query(sqlUsed, [companyIds]);
-      rows = r.rows;
+      rows = applyQuestionFilters(r.rows, question);
     } catch {
       rows = [];
     }
@@ -728,17 +786,22 @@ async function askAccountingAssistant({ question, companyIds }) {
 
   if (ollama.online && ollama.modelInstalled) {
     try {
-      const sample = JSON.stringify(rows.slice(0, 30));
-      const analysisPrompt = `Você é um auditor fiscal/contábil brasileiro analisando dados reais do sistema FiscoTotal (${sourceLabel}).
-Pergunta do contador: "${question}"
-Dados exatos retornados (${rows.length} linhas):
+      const recentHistory = (Array.isArray(history) ? history : [])
+        .slice(-4)
+        .map((m) => `${m.role === 'user' ? 'Contador' : 'Assistente'}: ${String(m.text || '').slice(0, 350)}`)
+        .join('\n');
+      const sample = JSON.stringify(rows.slice(0, 50));
+      const analysisPrompt = `Você é um auditor fiscal/contábil brasileiro conversando com o contador no sistema FiscoTotal (${sourceLabel}).
+${recentHistory ? `Histórico recente da conversa:\n${recentHistory}\n` : ''}
+Pergunta atual do contador: "${question}"
+Dados exatos filtrados (${rows.length} linhas):
 ${sample}
 
-Escreva um resumo objetivo em português destacando totais, comparativos e pontos de atenção fiscal (ST, NCM, IBS/CBS). Não invente números que não estejam nos dados.`;
+Responda de forma direta e exata à pergunta do contador usando APENAS os dados acima. Se houver filtros (como estoque negativo, NCM, valores), destaque exatamente os itens que atendem à condição. Não invente números.`;
       answer = await callOllamaGenerate(analysisPrompt);
       return { answer, sql: sqlUsed, columns, rows, engine: ollama.provider || 'ollama', model: ollama.model };
-    } catch {
-      // fallback to deterministic summary
+    } catch (llmErr) {
+      answer += `\n\n[Aviso IA (${ollama.provider}): ${llmErr.message}]`;
     }
   }
 
@@ -747,6 +810,7 @@ Escreva um resumo objetivo em português destacando totais, comparativos e ponto
 
 module.exports = {
   validateSafeSelectSql,
+  applyQuestionFilters,
   getAiSettings,
   saveAiSettings,
   getOllamaStatus,
