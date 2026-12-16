@@ -449,6 +449,7 @@ function extractSearchKeywords(question) {
     'liste', 'listar', 'lista', 'buscar', 'todos', 'todas', 'tem', 'nesse', 'neste', 'mes',
     'empresa', 'dados', 'tabela', 'comparativo', 'estoque', 'negativo', 'negativos',
     'zerado', 'zerados', 'positivo', 'positivos', 'nja', 'na', 'no', 'do', 'da', 'de', 'em',
+    'desses', 'destes', 'deles', 'delas', 'dessa', 'desta', 'agora', 'apenas', 'somente',
   ]);
   return qNorm
     .replace(/[?!.,;:'"]/g, ' ')
