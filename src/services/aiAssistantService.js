@@ -2,7 +2,61 @@
 
 const config = require('../config');
 const { query } = require('../db/pool');
+const { encryptBuffer, decryptBuffer } = require('../utils/crypto');
 const { enqueueConnectorCommand, getConnectorCommand } = require('./connectorService');
+
+async function getAiSettings() {
+  try {
+    const r = await query("SELECT value FROM system_settings WHERE key = 'ai_settings'");
+    const v = (r.rows[0] && r.rows[0].value) || {};
+    let apiKey = '';
+    if (v.api_key_enc) {
+      try {
+        apiKey = decryptBuffer(v.api_key_enc).toString('utf8');
+      } catch {
+        apiKey = '';
+      }
+    }
+    return {
+      provider: v.provider || 'ollama',
+      model: v.model || config.ollamaModel,
+      customBaseUrl: v.custom_base_url || '',
+      hasApiKey: Boolean(v.api_key_enc),
+      apiKey,
+    };
+  } catch {
+    return {
+      provider: 'ollama',
+      model: config.ollamaModel,
+      customBaseUrl: '',
+      hasApiKey: false,
+      apiKey: '',
+    };
+  }
+}
+
+async function saveAiSettings({ provider, model, apiKey, customBaseUrl, actor }) {
+  const allowed = ['ollama', 'google', 'anthropic', 'deepseek', 'openai'];
+  const safeProvider = allowed.includes(provider) ? provider : 'ollama';
+  const prevRes = await query("SELECT value FROM system_settings WHERE key = 'ai_settings'");
+  const prev = (prevRes.rows[0] && prevRes.rows[0].value) || {};
+
+  const nextVal = {
+    provider: safeProvider,
+    model: String(model || config.ollamaModel).trim(),
+    custom_base_url: customBaseUrl !== undefined ? String(customBaseUrl).trim() : (prev.custom_base_url || ''),
+    api_key_enc: apiKey ? encryptBuffer(Buffer.from(String(apiKey).trim(), 'utf8')) : (prev.api_key_enc || ''),
+  };
+
+  await query(
+    `INSERT INTO system_settings (key, value, updated_by, updated_at)
+     VALUES ('ai_settings', $1::jsonb, $2, NOW())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+    [JSON.stringify(nextVal), actor ? actor.id : null]
+  );
+
+  return getAiSettings();
+}
 
 const FORBIDDEN_SQL_RE = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|CREATE|COPY|EXECUTE|CALL|DO|PG_SLEEP|PG_READ_FILE|PG_LS_DIR|SET|VACUUM|ANALYZE)\b/i;
 
@@ -33,24 +87,53 @@ function validateSafeSelectSql(rawSql) {
 }
 
 async function getOllamaStatus() {
+  const settings = await getAiSettings();
+  let ollamaOnline = false;
+  let models = [];
   try {
     const res = await fetch(`${config.ollamaUrl.replace(/\/+$/, '')}/api/tags`, {
       signal: AbortSignal.timeout(2500),
     });
-    if (!res.ok) return { online: false, model: config.ollamaModel, modelInstalled: false, installedModels: [] };
-    const data = await res.json();
-    const models = (data.models || []).map((m) => m.name);
-    const baseModel = config.ollamaModel.split(':')[0];
-    const modelInstalled = models.some((m) => m === config.ollamaModel || m.startsWith(`${baseModel}:`));
-    return {
-      online: true,
-      model: config.ollamaModel,
-      modelInstalled,
-      installedModels: models,
-    };
+    if (res.ok) {
+      ollamaOnline = true;
+      const data = await res.json();
+      models = (data.models || []).map((m) => m.name);
+    }
   } catch {
-    return { online: false, model: config.ollamaModel, modelInstalled: false, installedModels: [] };
+    ollamaOnline = false;
   }
+
+  const activeModel = settings.model || config.ollamaModel;
+  const baseModel = activeModel.split(':')[0];
+  const ollamaModelInstalled = models.some((m) => m === activeModel || m.startsWith(`${baseModel}:`));
+  const isCloudReady = settings.provider !== 'ollama' && Boolean(settings.apiKey);
+
+  return {
+    provider: settings.provider,
+    model: activeModel,
+    customBaseUrl: settings.customBaseUrl,
+    hasApiKey: settings.hasApiKey,
+    online: settings.provider === 'ollama' ? ollamaOnline : isCloudReady,
+    ollamaOnline,
+    modelInstalled: settings.provider === 'ollama' ? ollamaModelInstalled : isCloudReady,
+    installedModels: models,
+  };
+}
+
+async function deleteOllamaModel(modelName) {
+  const name = String(modelName || '').trim();
+  if (!name) throw new Error('Informe o nome do modelo a remover.');
+  const res = await fetch(`${config.ollamaUrl.replace(/\/+$/, '')}/api/delete`, {
+    method: 'DELETE',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(`Falha ao apagar modelo (${res.status}): ${txt}`);
+  }
+  return { ok: true, deleted: name };
 }
 
 async function pullOllamaModel(modelName = config.ollamaModel) {
@@ -68,11 +151,76 @@ async function pullOllamaModel(modelName = config.ollamaModel) {
 }
 
 async function callOllamaGenerate(prompt, timeoutMs = 90000) {
+  const settings = await getAiSettings();
+  const provider = settings.provider || 'ollama';
+  const model = settings.model || config.ollamaModel;
+
+  if (provider === 'google') {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.apiKey)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.1 },
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data.error && data.error.message) || `Google Gemini HTTP ${res.status}`);
+    return String(data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  }
+
+  if (provider === 'anthropic') {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': settings.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 2048,
+        temperature: 0.1,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data.error && data.error.message) || `Anthropic Claude HTTP ${res.status}`);
+    return String(data.content?.[0]?.text || '').trim();
+  }
+
+  if (provider === 'deepseek' || provider === 'openai') {
+    const baseUrl =
+      provider === 'deepseek'
+        ? 'https://api.deepseek.com/v1'
+        : (settings.customBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${settings.apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.1,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data.error && data.error.message) || `${provider} HTTP ${res.status}`);
+    return String(data.choices?.[0]?.message?.content || '').trim();
+  }
+
+  // Default: local isolated Ollama
   const res = await fetch(`${config.ollamaUrl.replace(/\/+$/, '')}/api/generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      model: config.ollamaModel,
+      model,
       prompt,
       stream: false,
       options: { temperature: 0.1 },
@@ -588,7 +736,7 @@ ${sample}
 
 Escreva um resumo objetivo em português destacando totais, comparativos e pontos de atenção fiscal (ST, NCM, IBS/CBS). Não invente números que não estejam nos dados.`;
       answer = await callOllamaGenerate(analysisPrompt);
-      return { answer, sql: sqlUsed, columns, rows, engine: 'ollama', model: ollama.model };
+      return { answer, sql: sqlUsed, columns, rows, engine: ollama.provider || 'ollama', model: ollama.model };
     } catch {
       // fallback to deterministic summary
     }
@@ -599,7 +747,10 @@ Escreva um resumo objetivo em português destacando totais, comparativos e ponto
 
 module.exports = {
   validateSafeSelectSql,
+  getAiSettings,
+  saveAiSettings,
   getOllamaStatus,
   pullOllamaModel,
+  deleteOllamaModel,
   askAccountingAssistant,
 };

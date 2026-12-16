@@ -5203,9 +5203,9 @@ async function renderAiChatView() {
 
   const statusBadge = status.online
     ? status.modelInstalled
-      ? `<span class="badge badge-pronta_entrada">Ollama Offline Ativo (${esc(status.model)})</span>`
+      ? `<span class="badge badge-pronta_entrada">${esc(status.provider === 'ollama' ? 'Ollama Offline Ativo' : `IA Externa (${status.provider})`)} (${esc(status.model)})</span>`
       : `<span class="badge badge-em_analise">Ollama Conectado — Modelo "${esc(status.model)}" ainda não baixado</span>`
-    : `<span class="badge badge-neutral">Modo Analítico Local (Ollama não detectado)</span>`;
+    : `<span class="badge badge-neutral">Modo Analítico Local (${esc(status.provider || 'ollama')} offline)</span>`;
 
   const main = document.getElementById('main-content');
   main.innerHTML = `
@@ -5213,13 +5213,16 @@ async function renderAiChatView() {
       <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:10px">
         <div class="row-gap">
           ${statusBadge}
-          <span class="muted-sm">Rede interna isolada da internet • Leitura segura no PostgreSQL</span>
+          <span class="muted-sm">Leitura segura no PostgreSQL</span>
         </div>
-        ${
-          status.online && !status.modelInstalled && isAdmin
-            ? `<button id="ai-pull-btn" class="btn btn-warning btn-sm">Baixar Modelo ${esc(status.model)} (1ª vez)</button>`
-            : ''
-        }
+        <div class="row-gap">
+          ${
+            status.ollamaOnline && !status.modelInstalled && isAdmin && status.provider === 'ollama'
+              ? `<button id="ai-pull-btn" class="btn btn-warning btn-sm">Baixar Modelo ${esc(status.model)} (1ª vez)</button>`
+              : ''
+          }
+          ${isAdmin ? `<button id="ai-cfg-btn" class="btn btn-outline btn-sm">Configurar IA / Modelos</button>` : ''}
+        </div>
       </div>
 
       <div class="row-gap" style="flex-wrap:wrap;gap:8px">
@@ -5239,11 +5242,18 @@ async function renderAiChatView() {
               <div style="padding:12px;border-radius:8px;background:${msg.role === 'user' ? '#eff6ff' : '#ffffff'};border:1px solid var(--border)">
                 <div class="row-gap" style="justify-content:space-between;margin-bottom:6px">
                   <strong>${msg.role === 'user' ? 'Contador' : 'Assistente FiscoTotal (' + esc(msg.engine || 'local') + ')'}</strong>
-                  ${
-                    msg.rows && msg.rows.length > 0
-                      ? `<button class="btn btn-success btn-sm" data-ai-csv="${idx}">Exportar Excel (.csv)</button>`
-                      : ''
-                  }
+                  <div class="row-gap">
+                    ${
+                      msg.rows && msg.rows.length > 0
+                        ? `<button class="btn btn-success btn-sm" data-ai-csv="${idx}">Exportar Excel (.csv)</button>`
+                        : ''
+                    }
+                    ${
+                      msg.role === 'assistant'
+                        ? `<button class="btn btn-outline btn-sm" data-ai-pdf="${idx}">Exportar PDF</button>`
+                        : ''
+                    }
+                  </div>
                 </div>
                 <div style="white-space:pre-wrap;font-size:13.5px">${esc(msg.text)}</div>
                 ${
@@ -5294,6 +5304,11 @@ async function renderAiChatView() {
     });
   }
 
+  const cfgBtn = document.getElementById('ai-cfg-btn');
+  if (cfgBtn) {
+    cfgBtn.addEventListener('click', () => openAiSettingsModal(status));
+  }
+
   main.querySelectorAll('[data-ai-prompt]').forEach((b) => {
     b.addEventListener('click', () => {
       document.getElementById('ai-chat-input').value = b.dataset.aiPrompt;
@@ -5315,6 +5330,37 @@ async function renderAiChatView() {
       a.href = URL.createObjectURL(blob);
       a.download = `fiscototal-ia-relatorio.csv`;
       a.click();
+    });
+  });
+
+  main.querySelectorAll('[data-ai-pdf]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const idx = Number(b.dataset.aiPdf);
+      const msg = state.aiChatHistory[idx];
+      if (!msg) return;
+      const prevUser = idx > 0 && state.aiChatHistory[idx - 1]?.role === 'user' ? state.aiChatHistory[idx - 1].text : '';
+      try {
+        const res = await fetch('/api/ai/export-pdf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            title: 'Relatorio Chat IA Contabil - FiscoTotal',
+            question: prevUser,
+            answer: msg.text || '',
+            columns: msg.columns || [],
+            rows: msg.rows || [],
+          }),
+        });
+        if (!res.ok) throw new Error('Falha ao gerar PDF.');
+        const blob = await res.blob();
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'fiscototal-ia-relatorio.pdf';
+        a.click();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
 
@@ -5350,6 +5396,159 @@ async function renderAiChatView() {
       sendBtn.disabled = false;
       sendBtn.textContent = 'Consultar IA';
     }
+  });
+}
+
+async function openAiSettingsModal(status) {
+  const models = status.installedModels || [];
+  openModal(
+    'Configurar Provedor & Modelos de IA',
+    `
+    <div class="stack-md">
+      <form id="ai-settings-form" class="stack-sm" style="border:1px solid var(--border);padding:12px;border-radius:8px">
+        <div class="grid-2" style="gap:10px">
+          <div class="field">
+            <label>Provedor de IA</label>
+            <select id="ais-provider">
+              <option value="ollama" ${status.provider === 'ollama' ? 'selected' : ''}>Ollama Offline (VPS Isolada)</option>
+              <option value="google" ${status.provider === 'google' ? 'selected' : ''}>Google Gemini (Pago / API)</option>
+              <option value="anthropic" ${status.provider === 'anthropic' ? 'selected' : ''}>Anthropic Claude (Pago / API)</option>
+              <option value="deepseek" ${status.provider === 'deepseek' ? 'selected' : ''}>DeepSeek (Pago / API)</option>
+              <option value="openai" ${status.provider === 'openai' ? 'selected' : ''}>OpenAI / Muse / API Compatível</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Modelo Ativo</label>
+            <input id="ais-model" required value="${esc(status.model || 'qwen2.5:3b')}" placeholder="qwen2.5:3b / gemini-2.5-flash / deepseek-chat" />
+          </div>
+        </div>
+        <div id="ais-cloud-fields" class="${status.provider === 'ollama' ? 'hidden' : ''} stack-sm">
+          <div class="field">
+            <label>API Key ${status.hasApiKey ? '(já cadastrada — deixe vazio para manter)' : ''}</label>
+            <input id="ais-key" type="password" placeholder="Cole sua chave API aqui..." />
+          </div>
+          <div class="field">
+            <label>Base URL Customizada (opcional — para Muse, OpenRouter, etc.)</label>
+            <input id="ais-base-url" value="${esc(status.customBaseUrl || '')}" placeholder="Ex.: https://api.openai.com/v1" />
+          </div>
+        </div>
+        <button type="submit" class="btn btn-primary btn-sm">Salvar Configuração de IA</button>
+      </form>
+
+      <div style="border:1px solid var(--border);padding:12px;border-radius:8px" class="stack-sm">
+        <strong>Modelos Ollama Instalados na VPS (${models.length})</strong>
+        <div class="row-gap">
+          <input id="ais-pull-name" style="flex:1" placeholder="Ex.: qwen2.5:7b, llama3.1:8b, mistral" />
+          <button type="button" id="ais-pull-go" class="btn btn-warning btn-sm">Baixar Novo Modelo</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Modelo</th><th>Ações</th></tr></thead>
+            <tbody>
+              ${
+                models.length === 0
+                  ? '<tr><td colspan="2" class="muted-sm">Nenhum modelo Ollama baixado ainda.</td></tr>'
+                  : models
+                      .map(
+                        (m) => `
+                    <tr>
+                      <td class="mono"><strong>${esc(m)}</strong> ${m === status.model && status.provider === 'ollama' ? '<span class="badge badge-pronta_entrada">Ativo</span>' : ''}</td>
+                      <td>
+                        <div class="row-gap">
+                          <button type="button" class="btn btn-outline btn-sm" data-use-model="${esc(m)}">Usar</button>
+                          <button type="button" class="btn btn-danger btn-sm" data-del-model="${esc(m)}">Apagar</button>
+                        </div>
+                      </td>
+                    </tr>
+                  `
+                      )
+                      .join('')
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `,
+    true
+  );
+
+  const provSel = document.getElementById('ais-provider');
+  const modelInp = document.getElementById('ais-model');
+  const cloudWrap = document.getElementById('ais-cloud-fields');
+  const defaultModels = {
+    ollama: 'qwen2.5:3b',
+    google: 'gemini-2.5-flash',
+    anthropic: 'claude-sonnet-4-20250514',
+    deepseek: 'deepseek-chat',
+    openai: 'gpt-4o-mini',
+  };
+  provSel.addEventListener('change', () => {
+    cloudWrap.classList.toggle('hidden', provSel.value === 'ollama');
+    modelInp.value = defaultModels[provSel.value] || modelInp.value;
+  });
+
+  document.getElementById('ai-settings-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/api/ai/config', {
+        method: 'POST',
+        body: JSON.stringify({
+          provider: provSel.value,
+          model: modelInp.value,
+          api_key: document.getElementById('ais-key').value || undefined,
+          custom_base_url: document.getElementById('ais-base-url').value,
+        }),
+      });
+      toast('Configuração de IA salva!', 'success');
+      closeModal();
+      await renderAiChatView();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  document.getElementById('ais-pull-go').addEventListener('click', async () => {
+    const name = document.getElementById('ais-pull-name').value.trim();
+    if (!name) return;
+    const btn = document.getElementById('ais-pull-go');
+    btn.disabled = true;
+    btn.textContent = 'Baixando...';
+    try {
+      await api('/api/ai/pull-model', { method: 'POST', body: JSON.stringify({ model: name }) });
+      toast(`Modelo "${name}" baixado!`, 'success');
+      const fresh = await api('/api/ai/status');
+      await openAiSettingsModal(fresh);
+    } catch (err) {
+      toast(err.message, 'error');
+      btn.disabled = false;
+      btn.textContent = 'Baixar Novo Modelo';
+    }
+  });
+
+  document.querySelectorAll('[data-use-model]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      await api('/api/ai/config', {
+        method: 'POST',
+        body: JSON.stringify({ provider: 'ollama', model: b.dataset.useModel }),
+      });
+      toast(`Modelo ativo alterado para ${b.dataset.useModel}`, 'success');
+      closeModal();
+      await renderAiChatView();
+    });
+  });
+
+  document.querySelectorAll('[data-del-model]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        await api(`/api/ai/ollama-model/${encodeURIComponent(b.dataset.delModel)}`, { method: 'DELETE' });
+        toast(`Modelo "${b.dataset.delModel}" removido.`, 'info');
+        const fresh = await api('/api/ai/status');
+        await openAiSettingsModal(fresh);
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
   });
 }
 

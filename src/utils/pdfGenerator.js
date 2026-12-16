@@ -500,6 +500,120 @@ function generateDanfePdf({ invoice, company, items, xmlDetails }) {
   return Buffer.from(chunks.join(''), 'latin1');
 }
 
+function generateAiReportPdf({ title = 'Relatório Chat IA Contábil - FiscoTotal', question = '', answer = '', columns = [], rows = [] }) {
+  const pageW = 595.28;
+  const pageH = 841.89;
+  const margin = 32;
+  const pages = [];
+  let cmds = [];
+  let y = pageH - 40;
+
+  const newPage = () => {
+    if (cmds.length > 0) pages.push(cmds.join('\n'));
+    cmds = [];
+    y = pageH - 40;
+  };
+
+  const drawText = (x, yy, text, size = 9, bold = false) => {
+    const font = bold ? 'F2' : 'F1';
+    cmds.push(`BT /${font} ${size} Tf ${x.toFixed(2)} ${yy.toFixed(2)} Td (${toWinAnsi(text)}) Tj ET`);
+  };
+
+  drawText(margin, y, title, 13, true);
+  y -= 16;
+  drawText(margin, y, `Gerado em: ${new Date().toLocaleString('pt-BR')}`, 8, false);
+  y -= 18;
+
+  if (question) {
+    drawText(margin, y, 'Pergunta do Contador:', 9.5, true);
+    y -= 13;
+    for (const line of wrapText(question, 95)) {
+      if (y < 45) newPage();
+      drawText(margin, y, line, 9, false);
+      y -= 12;
+    }
+    y -= 6;
+  }
+
+  if (answer) {
+    drawText(margin, y, 'Analise / Resumo:', 9.5, true);
+    y -= 13;
+    const paragraphs = String(answer).replace(/\*\*/g, '').split(/\r?\n/);
+    for (const p of paragraphs) {
+      const wrapped = p.trim() ? wrapText(p, 95) : [''];
+      for (const line of wrapped) {
+        if (y < 45) newPage();
+        if (line) drawText(margin, y, line, 8.8, false);
+        y -= 11.5;
+      }
+    }
+    y -= 8;
+  }
+
+  if (Array.isArray(rows) && rows.length > 0) {
+    const cols = Array.isArray(columns) && columns.length > 0 ? columns : Object.keys(rows[0]);
+    const showCols = cols.slice(0, 7);
+    if (y < 70) newPage();
+    drawText(margin, y, `Dados Retornados (${rows.length} registros):`, 9.5, true);
+    y -= 14;
+    const colW = (pageW - margin * 2) / Math.max(1, showCols.length);
+    const drawRow = (vals, bold = false) => {
+      if (y < 40) newPage();
+      vals.forEach((v, idx) => {
+        const s = String(v ?? '').slice(0, Math.max(8, Math.floor(colW / 5)));
+        drawText(margin + idx * colW, y, s, 7.5, bold);
+      });
+      y -= 11;
+    };
+    drawRow(showCols, true);
+    for (const r of rows.slice(0, 300)) {
+      drawRow(showCols.map((c) => r[c] ?? ''), false);
+    }
+  }
+
+  if (cmds.length > 0) pages.push(cmds.join('\n'));
+
+  const objects = [];
+  const addObj = (body) => {
+    objects.push(body);
+    return objects.length;
+  };
+  const font1Id = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>');
+  const font2Id = addObj('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>');
+  const pagesPlaceholderId = addObj('');
+  const pageIds = [];
+  for (const streamContent of pages) {
+    const streamBytes = Buffer.from(streamContent, 'latin1');
+    const contentId = addObj(`<< /Length ${streamBytes.length} >>\nstream\n${streamContent}\nendstream`);
+    const pageId = addObj(
+      `<< /Type /Page /Parent ${pagesPlaceholderId} 0 R /MediaBox [0 0 ${pageW} ${pageH}] ` +
+      `/Resources << /Font << /F1 ${font1Id} 0 R /F2 ${font2Id} 0 R >> >> /Contents ${contentId} 0 R >>`
+    );
+    pageIds.push(pageId);
+  }
+  objects[pagesPlaceholderId - 1] = `<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageIds.length} >>`;
+  const catalogId = addObj(`<< /Type /Catalog /Pages ${pagesPlaceholderId} 0 R >>`);
+
+  const chunks = ['%PDF-1.4\n%\xE2\xE3\xCF\xD3\n'];
+  const offsets = [0];
+  let offset = Buffer.byteLength(chunks[0], 'latin1');
+  objects.forEach((objBody, i) => {
+    const objStr = `${i + 1} 0 obj\n${objBody}\nendobj\n`;
+    offsets.push(offset);
+    chunks.push(objStr);
+    offset += Buffer.byteLength(objStr, 'latin1');
+  });
+  const xrefOffset = offset;
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i += 1) {
+    xref += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  const trailer = `trailer\n<< /Size ${objects.length + 1} /Root ${catalogId} 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  chunks.push(xref, trailer);
+  return Buffer.from(chunks.join(''), 'latin1');
+}
+
 module.exports = {
   generateDanfePdf,
+  generateAiReportPdf,
 };

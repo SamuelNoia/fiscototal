@@ -454,3 +454,16 @@ test('Rule engine respects applies_to for Compras (entrada) vs Vendas (saida)', 
   const saleFail = evaluateBusinessRules(rules, { operation_type: 'saida' }, [{ item_number: 1, description: 'A', cfop: '1102' }]);
   assert.equal(saleFail.hasDivergence, true);
 });
+
+test('AI report PDF generator produces valid PDF bytes', () => {
+  const { generateAiReportPdf } = require('../src/utils/pdfGenerator');
+  const buf = generateAiReportPdf({
+    title: 'Relatorio Chat IA - Teste',
+    question: 'Tem parafuso agulha?',
+    answer: 'Encontrados 14 produtos ativos.',
+    columns: ['PRODUTO', 'DESCRICAO', 'ESTOQUE'],
+    rows: [{ PRODUTO: '016060', DESCRICAO: 'PARAFUSO PONTO AGULHA', ESTOQUE: 19000 }],
+  });
+  assert.equal(Buffer.isBuffer(buf), true);
+  assert.equal(buf.slice(0, 8).toString('latin1'), '%PDF-1.4');
+});

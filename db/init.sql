@@ -398,6 +398,13 @@ ALTER TABLE company_erp_products ADD COLUMN IF NOT EXISTS active_flag VARCHAR(10
 CREATE INDEX IF NOT EXISTS idx_cqs_company ON connector_query_snapshots(company_id);
 CREATE INDEX IF NOT EXISTS idx_invoices_op_cat ON invoices(company_id, operation_type, doc_category, issued_at DESC);
 
+CREATE TABLE IF NOT EXISTS system_settings (
+  key VARCHAR(80) PRIMARY KEY,
+  value JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS connector_logs (
   id SERIAL PRIMARY KEY,
   connector_id INTEGER NOT NULL REFERENCES company_connectors(id) ON DELETE CASCADE,

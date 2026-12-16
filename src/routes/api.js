@@ -17,7 +17,7 @@ const {
 const { readJson, sendJson, sendError, parseCookies } = require('../utils/http');
 const { parseNFeXml } = require('../utils/xmlParser');
 const { parsePfxBuffer } = require('../utils/pfxHelper');
-const { generateDanfePdf } = require('../utils/pdfGenerator');
+const { generateDanfePdf, generateAiReportPdf } = require('../utils/pdfGenerator');
 const {
   ingestParsedNFe,
   applyFiscalUpdate,
@@ -71,7 +71,9 @@ const {
 } = require('../services/connectorService');
 const {
   getOllamaStatus,
+  saveAiSettings,
   pullOllamaModel,
+  deleteOllamaModel,
   askAccountingAssistant,
 } = require('../services/aiAssistantService');
 
@@ -1818,6 +1820,49 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       const result = await pullOllamaModel(model);
       await writeSystemAudit(user, 'OLLAMA_MODEL_PULLED', 'ai', model || 'default', {});
       return sendJson(res, 200, { ok: true, result });
+    }
+
+    if (pathname === '/api/ai/config' && method === 'POST') {
+      requireRole(user, ['admin']);
+      const body = await readJson(req);
+      await saveAiSettings({
+        provider: body.provider || 'ollama',
+        model: body.model,
+        apiKey: body.api_key,
+        customBaseUrl: body.custom_base_url,
+        actor: user,
+      });
+      await writeSystemAudit(user, 'AI_SETTINGS_UPDATED', 'ai', body.provider || 'ollama', { model: body.model });
+      const status = await getOllamaStatus();
+      return sendJson(res, 200, { ok: true, status });
+    }
+
+    const aiDelModelMatch = pathname.match(/^\/api\/ai\/ollama-model\/(.+)$/);
+    if (aiDelModelMatch && method === 'DELETE') {
+      requireRole(user, ['admin']);
+      const modelName = decodeURIComponent(aiDelModelMatch[1]);
+      const result = await deleteOllamaModel(modelName);
+      await writeSystemAudit(user, 'OLLAMA_MODEL_DELETED', 'ai', modelName, {});
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/ai/export-pdf' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req, 10 * 1024 * 1024);
+      const pdfBuf = generateAiReportPdf({
+        title: body.title || 'Relatorio Chat IA Contabil - FiscoTotal',
+        question: body.question || '',
+        answer: body.answer || '',
+        columns: body.columns || [],
+        rows: body.rows || [],
+      });
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': 'attachment; filename="fiscototal-ia-relatorio.pdf"',
+        'Content-Length': pdfBuf.length,
+        'Cache-Control': 'no-store',
+      });
+      return res.end(pdfBuf);
     }
 
     if (pathname === '/api/ai/chat' && method === 'POST') {
