@@ -4,22 +4,81 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+function listXmlFilesRecursive(rootDir, maxDepth = 8, maxScan = 25000) {
+  const results = [];
+
+  function walk(currentDir, depth) {
+    if (depth > maxDepth || results.length >= maxScan) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    // Sort descending so recent Year/Month folders (e.g. 2026\12) are scanned first
+    entries.sort((a, b) => b.name.localeCompare(a.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+    for (const entry of entries) {
+      if (results.length >= maxScan) return;
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath, depth + 1);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.xml')) {
+        results.push(fullPath);
+      }
+    }
+  }
+
+  walk(rootDir, 0);
+  return results;
+}
+
 function collectXmlFolder(config, store) {
   const folder = config.xmlFolder && config.xmlFolder.enabled ? config.xmlFolder.path : null;
   if (!folder || !fs.existsSync(folder)) return 0;
 
   let queued = 0;
-  const files = fs.readdirSync(folder).filter((f) => f.toLowerCase().endsWith('.xml'));
-  for (const file of files.slice(0, 100)) {
-    const fullPath = path.join(folder, file);
-    const stat = fs.statSync(fullPath);
-    if (!stat.isFile()) continue;
-    const xml = fs.readFileSync(fullPath, 'utf8');
-    const hash = crypto.createHash('sha256').update(xml).digest('hex');
-    if (store.getState(`xml_seen_${hash}`)) continue;
+  const maxPerCycle = Number(config.xmlFolder.maxPerCycle || 100);
+  const files = listXmlFilesRecursive(folder);
 
-    if (store.enqueue('xml', `xml_${hash}`, { xml, fileName: file })) {
+  for (const fullPath of files) {
+    if (queued >= maxPerCycle) break;
+
+    let stat;
+    try {
+      stat = fs.statSync(fullPath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || stat.size === 0) continue;
+
+    const pathKey = `xml_fstat_${crypto.createHash('sha1').update(fullPath.toLowerCase()).digest('hex')}`;
+    const statSig = `${stat.size}:${Math.floor(stat.mtimeMs)}`;
+    if (store.getState(pathKey) === statSig) continue;
+
+    let xml;
+    try {
+      xml = fs.readFileSync(fullPath, 'utf8');
+    } catch {
+      continue;
+    }
+
+    // Skip non-NFe auxiliary XMLs (status, batch receipts, events, cancellations) in ERP folders
+    if (!/<infNFe\b|<resNFe\b/i.test(xml)) {
+      store.setState(pathKey, statSig);
+      continue;
+    }
+
+    const hash = crypto.createHash('sha256').update(xml).digest('hex');
+    if (store.getState(`xml_seen_${hash}`)) {
+      store.setState(pathKey, statSig);
+      continue;
+    }
+
+    const relName = path.relative(folder, fullPath) || path.basename(fullPath);
+    if (store.enqueue('xml', `xml_${hash}`, { xml, fileName: relName })) {
       store.setState(`xml_seen_${hash}`, new Date().toISOString());
+      store.setState(pathKey, statSig);
       queued += 1;
     }
   }
@@ -269,6 +328,8 @@ async function executeReadOnlySql(config, sqlText) {
 }
 
 module.exports = {
+  listXmlFilesRecursive,
+  collectXmlFolder,
   collectFromErp,
   discoverDatabaseTables,
   executeReadOnlySql,

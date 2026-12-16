@@ -70,3 +70,40 @@ Na aba **Relatórios & Rankings**:
 - **Ranking por Valores**: maiores notas e distribuição por faixas de valor.
 - **Ranking por Fornecedor**: destaca o percentual de notas com divergência por fornecedor.
 - **Chegada vs Alterações Fiscais**: mostra lado a lado os dados originais de chegada e todas as alterações efetuadas pelo fiscal, com autor e motivo.
+
+---
+
+## 7. Instalação e Atualização do Agente Local no Cliente (ERP & Pasta de XMLs)
+
+O **FiscoTotal Agent (`fiscototal-agent.exe`)** roda em segundo plano no servidor Windows do cliente e sincroniza o banco do ERP (**EcoCentauro / Firebird**, **Eptus / MySQL**) e pastas de XML via **HTTPS de saída (porta 443)**, sem abrir portas no roteador e sem VPN.
+
+### 7.1. Primeira Instalação no Servidor do Cliente
+1. No FiscoTotal, acesse **Empresas & SEFAZ** e clique em **Conectores / Logs** na linha da empresa.
+2. Informe o **Nome do Agente** (ex.: `Servidor EcoCentauro Matriz`), selecione o **Sistema / Banco ERP** e clique em **Adicionar Agente / Gerar Token**.
+3. Clique em **Copiar Token** (ele aparece uma única vez por segurança).
+4. Clique em **Copiar Instalador PowerShell (.exe)**, abra o **PowerShell como Administrador** no servidor Windows do cliente, cole o comando e pressione **Enter**:
+   - Baixa `fiscototal-agent.exe` em `C:\FiscoTotal-Agent\`.
+   - Registra a tarefa de inicialização automática `FiscoTotal-Agent-Service` (roda oculto junto com o Windows).
+   - Cria o atalho **FiscoTotal Agent** na Área de Trabalho e abre a tela local do agente.
+5. Na janelinha do agente, cole a **URL do FiscoTotal** e o **Token** copiado, e clique em **Salvar e Conectar**.
+
+### 7.2. Como Atualizar o Agente no Cliente (Sem Ir ao Servidor)
+A partir da versão **`v1.1.0`** do agente, você **não precisa mais acessar o servidor do cliente** para futuras atualizações:
+
+1. **Atualização 100% Automática pelo Servidor (Recomendado — Ativo por Padrão)**:
+   - Em **Conectores / Logs → Banco & SQLs**, mantenha marcada a opção **Atualização Automática pelo Servidor**.
+   - Sempre que uma nova versão do agente for publicada no servidor FiscoTotal, o agente do cliente detecta automaticamente no ciclo de *heartbeat*, baixa o novo `.exe` via HTTPS, valida a integridade binária do executável Windows, substitui o arquivo preservando **Token**, **configurações** e **fila SQLite**, e reinicia o serviço sozinho.
+2. **Atualização Remota com 1 Clique pelo Portal**:
+   - Em **Empresas & SEFAZ → Conectores / Logs**, verifique a coluna **Status / Versão** (quando houver nova versão, aparecerá a etiqueta `Nova vX.Y.Z`).
+   - Com o agente **Online**, clique no botão verde **Atualizar Agente**. O portal acompanha o download remoto e confirma assim que o serviço reiniciar no cliente.
+3. **Atualização Manual via PowerShell (Apenas para migrar agentes antigos `v1.0.0` → `v1.1.0`)**:
+   - Caso algum cliente ainda esteja com o primeiro agente `v1.0.0` instalado (anterior ao auto-update remoto), clique em **Copiar Atualizador PowerShell** no topo da tela **Conectores / Logs** e execute **uma única vez** no PowerShell como Administrador no cliente:
+     ```powershell
+     Stop-Process -Name "fiscototal-agent" -Force -ErrorAction SilentlyContinue; $dir="C:\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\fiscototal-agent.exe"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe; & $exe --install-service; Start-Process -FilePath $exe -ArgumentList "--bg-daemon" -WindowStyle Hidden
+     ```
+   - Esse comando atualiza apenas o `.exe` e **preserva o Token e todos os dados já configurados**. A partir daí (`v1.1.0+`), todas as próximas atualizações passam a ocorrer 100% pelo servidor do FiscoTotal.
+
+### 7.3. Pasta de XMLs por Ano/Mês/Série e SQLs Predefinidos (PT-BR / R$)
+No botão **Banco & SQLs** do conector:
+- **Pasta de XMLs Autorizados (Varredura Recursiva)**: basta informar a pasta raiz da empresa/filial (ex. no EcoCentauro: `C:\ecosis\nfe\Arquivos\04\NFe\Processos-Exportar`). O agente percorre automaticamente todas as subpastas de **Ano, Mês e Série** (`2026\12\Serie_002\0000`, `2025\...`, etc.), priorizando os meses mais recentes, ignorando XMLs auxiliares de recibo/status e separando **NF-e (Fiscal)** de **NFC-e (Cupom)**.
+- **SQLs Predefinidos**: cadastre consultas `SELECT` ou `WITH` para **Produtos**, **Estoque Atual**, **Compra/Venda Fiscal** e **Cupom** com nomes de colunas em **Português do Brasil** e valores em **Real Brasileiro (`R$ 1.234,56`)** — o sincronizador converte e alimenta automaticamente o banco analítico e o Assistente Contábil IA.

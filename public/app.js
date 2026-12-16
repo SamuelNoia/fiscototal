@@ -2430,14 +2430,19 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
   };
 
   const psInstallCmd = `Stop-Process -Name "fiscototal-agent" -Force -ErrorAction SilentlyContinue; $dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe; & $exe --install-service; $ws=New-Object -ComObject WScript.Shell; $lnk=$ws.CreateShortcut(([Environment]::GetFolderPath('Desktop'))+"\\FiscoTotal Agent.lnk"); $lnk.TargetPath=$exe; $lnk.WorkingDirectory=$dir; $lnk.WindowStyle=7; $lnk.Save(); Start-Process -FilePath $exe -WindowStyle Hidden`;
+  const psUpdateCmd = `Stop-Process -Name "fiscototal-agent" -Force -ErrorAction SilentlyContinue; $dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe; & $exe --install-service; Start-Process -FilePath $exe -ArgumentList "--bg-daemon" -WindowStyle Hidden; Write-Host "FiscoTotal Agent atualizado com sucesso preservando Token e fila SQLite!" -ForegroundColor Green`;
+  const latestVer = data.latest_agent_version || '1.1.0';
 
   openModal(
     `Conectores / Agentes Locais — ${company.razao_social}`,
     `
     <div class="stack-md">
       <div class="alert alert-info row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
-        <span>Cadastre um ou mais agentes locais (redundância) para conectar o ERP via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Produtos sincronizados: <strong>${data.erp_products_count || 0}</strong>.</span>
-        <button type="button" id="btn-copy-ps-always" class="btn btn-success btn-sm">Copiar Instalador PowerShell (.exe)</button>
+        <span>Conecte o ERP via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Versão atual do Agente: <strong>v${esc(latestVer)}</strong> (auto-update ativo a partir da v1.1.0). Produtos sincronizados: <strong>${data.erp_products_count || 0}</strong>.</span>
+        <div class="row-gap">
+          <button type="button" id="btn-copy-ps-always" class="btn btn-success btn-sm">Copiar Instalador PowerShell (.exe)</button>
+          <button type="button" id="btn-copy-ps-update" class="btn btn-outline btn-sm" title="Atualiza o .exe mantendo Token e configurações intactos (útil para migrar da v1.0.0 para v1.1.0)">Copiar Atualizador PowerShell</button>
+        </div>
       </div>
 
       ${
@@ -2534,7 +2539,13 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
                       <strong>${esc(c.name)}</strong>
                       <div class="muted-sm">${esc(erpLabels[c.erp_type] || c.erp_type)} | <span class="mono">${esc(c.token_prefix)}</span></div>
                     </td>
-                    <td>${statusBadge(c.status)}</td>
+                    <td>
+                      ${statusBadge(c.status)}
+                      <div class="muted-sm" style="margin-top:4px">
+                        Versão: <strong>${c.agent_version ? `v${esc(c.agent_version)}` : '-'}</strong>
+                        ${c.update_available ? `<span class="badge badge-em_analise" style="font-size:10px">Nova v${esc(c.latest_agent_version || latestVer)}</span>` : ''}
+                      </div>
+                    </td>
                     <td>
                       <div class="mono muted-sm">${esc(c.hostname || '-')} ${c.local_ip ? `(${esc(c.local_ip)})` : ''}</div>
                       <div class="muted-sm">Fila offline: <strong>${c.queue_pending || 0}</strong></div>
@@ -2546,6 +2557,7 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
                     <td>
                       <div class="row-gap">
                         <button class="btn btn-primary btn-sm" data-conn-admin="${c.id}">Banco &amp; SQLs</button>
+                        <button class="btn btn-success btn-sm" data-conn-update="${c.id}" ${c.status !== 'online' ? 'disabled title="Agente precisa estar Online (v1.1.0+)"' : 'title="Baixar nova versão e reiniciar agente remotamente no cliente"'}>Atualizar Agente</button>
                         <button class="btn btn-outline btn-sm" data-conn-edit="${c.id}">Editar</button>
                         <button class="btn btn-outline btn-sm" data-conn-toggle="${c.id}" data-active="${c.active}">${c.active ? 'Desativar' : 'Ativar'}</button>
                         <button class="btn btn-warning btn-sm" data-conn-regen="${c.id}">Novo Token</button>
@@ -2595,6 +2607,49 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
 
   document.getElementById('btn-copy-ps-always').addEventListener('click', () => {
     copyTextToClipboard(psInstallCmd, 'Instalador PowerShell (.exe)');
+  });
+  const btnPsUpdate = document.getElementById('btn-copy-ps-update');
+  if (btnPsUpdate) {
+    btnPsUpdate.addEventListener('click', () => {
+      copyTextToClipboard(psUpdateCmd, 'Atualizador PowerShell (preserva Token)');
+    });
+  }
+
+  document.querySelectorAll('[data-conn-update]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const cid = Number(b.dataset.connUpdate);
+      const origText = b.textContent;
+      b.disabled = true;
+      b.textContent = 'Enviando...';
+      try {
+        const { command } = await api(`/api/companies/${company.id}/connectors/${cid}/commands`, {
+          method: 'POST',
+          body: JSON.stringify({ command_type: 'update_agent', payload: {} }),
+        });
+        toast('Comando de atualização remota enviado! Aguardando o agente baixar e reiniciar (~20s)...', 'info');
+        for (let i = 0; i < 20; i += 1) {
+          await new Promise((r) => setTimeout(r, 2000));
+          const { command: st } = await api(`/api/companies/${company.id}/connectors/${cid}/commands/${command.id}`);
+          if (st.status === 'done') {
+            toast(st.result?.message || 'Agente atualizado com sucesso! Reiniciando serviço no cliente...', 'success');
+            setTimeout(() => openConnectorsModal(company), 3500);
+            return;
+          }
+          if (st.status === 'error') {
+            toast(st.result?.error || 'Falha ao atualizar agente remotamente.', 'error');
+            b.disabled = false;
+            b.textContent = origText;
+            return;
+          }
+        }
+        toast('Solicitação enviada (verifique se o agente já está na v1.1.0+; na v1.0.0 use o botão "Copiar Atualizador PowerShell" uma única vez).', 'info');
+        await openConnectorsModal(company);
+      } catch (err) {
+        toast(err.message, 'error');
+        b.disabled = false;
+        b.textContent = origText;
+      }
+    });
   });
 
   if (revealedToken) {
@@ -2777,6 +2832,10 @@ async function openConnectorAdminModal(company, connector) {
             <textarea id="ca-inv-sql" rows="2" placeholder="SELECT ... AS access_key, ... AS raw_xml">${esc(cfg.invoices_query || '')}</textarea>
           </div>
         </div>
+        <label class="row-gap" style="cursor:pointer;font-size:13px;margin:4px 0">
+          <input type="checkbox" id="ca-auto-update" ${cfg.auto_update !== false ? 'checked' : ''} />
+          <span><strong>Atualização Automática pelo Servidor:</strong> manter o agente do cliente sempre na última versão sem precisar acessar o servidor local</span>
+        </label>
         <div class="row-gap">
           <button type="submit" class="btn btn-primary btn-sm">Salvar Configuração Remota</button>
           <button type="button" id="ca-test-db" class="btn btn-warning btn-sm">Testar Banco &amp; Listar Tabelas no Agente</button>
@@ -2915,6 +2974,7 @@ async function openConnectorAdminModal(company, connector) {
           db_password: document.getElementById('ca-pass').value || undefined,
           products_query: document.getElementById('ca-prod-sql').value,
           invoices_query: document.getElementById('ca-inv-sql').value,
+          auto_update: document.getElementById('ca-auto-update') ? document.getElementById('ca-auto-update').checked : true,
         }),
       });
       connector = res.connector;
@@ -2955,16 +3015,16 @@ async function openConnectorAdminModal(company, connector) {
     const dt6 = d6.toISOString().slice(0, 10);
     const templates = {
       produtos: isMy
-        ? 'SELECT codigo AS erp_code, descricao AS description, ncm, cest, cst AS cst_csosn, preco_venda AS sale_price, custo AS cost_price, estoque AS stock_qty FROM produtos LIMIT 5000'
-        : 'SELECT FIRST 5000 CODIGO AS erp_code, DESCRICAO AS description, NCM AS ncm, CEST AS cest, CST AS cst_csosn, PRECOVENDA AS sale_price, CUSTOFINAL AS cost_price, ESTDISPONIVEL AS stock_qty FROM PRODUTOS',
+        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, ncm AS NCM, cest AS CEST, cst AS CST, preco_venda AS PRECO_VENDA, custo AS CUSTO_FINAL, estoque AS ESTOQUE FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, PG.CODIGOBARRA AS CODBARRAS, P.CUSTOFINAL AS CUSTO_FINAL, P.PRPRATICADO AS PRECO_VENDA, P.ESTDISPONIVEL AS ESTOQUE, P.ATIVO AS ATIVO FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
       estoque: isMy
-        ? 'SELECT codigo AS erp_code, descricao AS description, ncm, estoque AS stock_qty, custo AS cost_price FROM produtos LIMIT 5000'
-        : 'SELECT FIRST 5000 PRODUTO AS erp_code, PRODUTO AS description, ESTDISPONIVEL AS stock_qty, CUSTOFINAL AS cost_price, PRPRATICADO AS sale_price FROM ESTOQUE',
-      compra_fiscal: `-- Compra Fiscal (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 NF AS nfe_number, CHAVE AS access_key, EMISSAO AS issued_at, FORNECEDOR AS supplier_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, CFOP AS cfop, CST AS cst_csosn, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value, VLICMS AS icms_value, VLST AS icms_st_value FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
-      compra_cupom: `-- Compra Cupom (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 DOC_ID AS nfe_number, DATA AS issued_at, FORNECEDOR AS supplier_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
-      venda_fiscal: `-- Venda Fiscal (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 NF AS nfe_number, CHAVE AS access_key, EMISSAO AS issued_at, CLIENTE AS dest_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, CFOP AS cfop, CST AS cst_csosn, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value, VLICMS AS icms_value, VLST AS icms_st_value FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
-      venda_cupom: `-- Venda Cupom (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 COO AS nfe_number, DATA AS issued_at, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value FROM VENDAS_CUPOM WHERE DATA >= '${dt6}'`,
-      custom: 'SELECT FIRST 100 * FROM PRODUTOS',
+        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, estoque AS ESTOQUE_DISPONIVEL FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, P.ESTDISPONIVEL AS ESTOQUE_DISPONIVEL FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
+      compra_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      compra_cupom: `SELECT FIRST 5000 DOC_ID AS NUMERO_DOC, DATA AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
+      venda_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, CLIENTE AS CLIENTE, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      venda_cupom: `SELECT FIRST 5000 COO AS NUMERO_CUPOM, DATA AS DATA_EMISSAO, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM VENDAS_CUPOM WHERE DATA >= '${dt6}'`,
+      custom: 'SELECT FIRST 100 * FROM TESTPRODUTOGERAL',
     };
     document.getElementById('ca-sql-text').value = templates[role] || templates.custom;
     if (!document.getElementById('ca-sql-name').value) {
@@ -3661,14 +3721,19 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
   };
 
   const psInstallCmd = `Stop-Process -Name "fiscototal-agent" -Force -ErrorAction SilentlyContinue; $dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe; & $exe --install-service; $ws=New-Object -ComObject WScript.Shell; $lnk=$ws.CreateShortcut(([Environment]::GetFolderPath('Desktop'))+"\\FiscoTotal Agent.lnk"); $lnk.TargetPath=$exe; $lnk.WorkingDirectory=$dir; $lnk.WindowStyle=7; $lnk.Save(); Start-Process -FilePath $exe -WindowStyle Hidden`;
+  const psUpdateCmd = `Stop-Process -Name "fiscototal-agent" -Force -ErrorAction SilentlyContinue; $dir="C:\\FiscoTotal-Agent"; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $exe="$dir\\fiscototal-agent.exe"; Invoke-WebRequest -Uri "https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe" -OutFile $exe; & $exe --install-service; Start-Process -FilePath $exe -ArgumentList "--bg-daemon" -WindowStyle Hidden; Write-Host "FiscoTotal Agent atualizado com sucesso preservando Token e fila SQLite!" -ForegroundColor Green`;
+  const latestVer = data.latest_agent_version || '1.1.0';
 
   openModal(
     `Conectores / Agentes Locais — ${company.razao_social}`,
     `
     <div class="stack-md">
       <div class="alert alert-info row-gap" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
-        <span>Cadastre um ou mais agentes locais (redundância) para conectar o ERP via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Produtos sincronizados: <strong>${data.erp_products_count || 0}</strong>.</span>
-        <button type="button" id="btn-copy-ps-always" class="btn btn-success btn-sm">Copiar Instalador PowerShell (.exe)</button>
+        <span>Conecte o ERP via <strong>HTTPS de saída</strong> (sem abrir portas e sem VPN). Versão atual do Agente: <strong>v${esc(latestVer)}</strong> (auto-update ativo a partir da v1.1.0). Produtos sincronizados: <strong>${data.erp_products_count || 0}</strong>.</span>
+        <div class="row-gap">
+          <button type="button" id="btn-copy-ps-always" class="btn btn-success btn-sm">Copiar Instalador PowerShell (.exe)</button>
+          <button type="button" id="btn-copy-ps-update" class="btn btn-outline btn-sm" title="Atualiza o .exe mantendo Token e configurações intactos (útil para migrar da v1.0.0 para v1.1.0)">Copiar Atualizador PowerShell</button>
+        </div>
       </div>
 
       ${
@@ -3765,7 +3830,13 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
                       <strong>${esc(c.name)}</strong>
                       <div class="muted-sm">${esc(erpLabels[c.erp_type] || c.erp_type)} | <span class="mono">${esc(c.token_prefix)}</span></div>
                     </td>
-                    <td>${statusBadge(c.status)}</td>
+                    <td>
+                      ${statusBadge(c.status)}
+                      <div class="muted-sm" style="margin-top:4px">
+                        Versão: <strong>${c.agent_version ? `v${esc(c.agent_version)}` : '-'}</strong>
+                        ${c.update_available ? `<span class="badge badge-em_analise" style="font-size:10px">Nova v${esc(c.latest_agent_version || latestVer)}</span>` : ''}
+                      </div>
+                    </td>
                     <td>
                       <div class="mono muted-sm">${esc(c.hostname || '-')} ${c.local_ip ? `(${esc(c.local_ip)})` : ''}</div>
                       <div class="muted-sm">Fila offline: <strong>${c.queue_pending || 0}</strong></div>
@@ -3777,6 +3848,7 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
                     <td>
                       <div class="row-gap">
                         <button class="btn btn-primary btn-sm" data-conn-admin="${c.id}">Banco &amp; SQLs</button>
+                        <button class="btn btn-success btn-sm" data-conn-update="${c.id}" ${c.status !== 'online' ? 'disabled title="Agente precisa estar Online (v1.1.0+)"' : 'title="Baixar nova versão e reiniciar agente remotamente no cliente"'}>Atualizar Agente</button>
                         <button class="btn btn-outline btn-sm" data-conn-edit="${c.id}">Editar</button>
                         <button class="btn btn-outline btn-sm" data-conn-toggle="${c.id}" data-active="${c.active}">${c.active ? 'Desativar' : 'Ativar'}</button>
                         <button class="btn btn-warning btn-sm" data-conn-regen="${c.id}">Novo Token</button>
@@ -3826,6 +3898,49 @@ async function openConnectorsModal(company, revealedToken = null, revealedErpTyp
 
   document.getElementById('btn-copy-ps-always').addEventListener('click', () => {
     copyTextToClipboard(psInstallCmd, 'Instalador PowerShell (.exe)');
+  });
+  const btnPsUpdate = document.getElementById('btn-copy-ps-update');
+  if (btnPsUpdate) {
+    btnPsUpdate.addEventListener('click', () => {
+      copyTextToClipboard(psUpdateCmd, 'Atualizador PowerShell (preserva Token)');
+    });
+  }
+
+  document.querySelectorAll('[data-conn-update]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const cid = Number(b.dataset.connUpdate);
+      const origText = b.textContent;
+      b.disabled = true;
+      b.textContent = 'Enviando...';
+      try {
+        const { command } = await api(`/api/companies/${company.id}/connectors/${cid}/commands`, {
+          method: 'POST',
+          body: JSON.stringify({ command_type: 'update_agent', payload: {} }),
+        });
+        toast('Comando de atualização remota enviado! Aguardando o agente baixar e reiniciar (~20s)...', 'info');
+        for (let i = 0; i < 20; i += 1) {
+          await new Promise((r) => setTimeout(r, 2000));
+          const { command: st } = await api(`/api/companies/${company.id}/connectors/${cid}/commands/${command.id}`);
+          if (st.status === 'done') {
+            toast(st.result?.message || 'Agente atualizado com sucesso! Reiniciando serviço no cliente...', 'success');
+            setTimeout(() => openConnectorsModal(company), 3500);
+            return;
+          }
+          if (st.status === 'error') {
+            toast(st.result?.error || 'Falha ao atualizar agente remotamente.', 'error');
+            b.disabled = false;
+            b.textContent = origText;
+            return;
+          }
+        }
+        toast('Solicitação enviada (verifique se o agente já está na v1.1.0+; na v1.0.0 use o botão "Copiar Atualizador PowerShell" uma única vez).', 'info');
+        await openConnectorsModal(company);
+      } catch (err) {
+        toast(err.message, 'error');
+        b.disabled = false;
+        b.textContent = origText;
+      }
+    });
   });
 
   if (revealedToken) {
@@ -4008,6 +4123,10 @@ async function openConnectorAdminModal(company, connector) {
             <textarea id="ca-inv-sql" rows="2" placeholder="SELECT ... AS access_key, ... AS raw_xml">${esc(cfg.invoices_query || '')}</textarea>
           </div>
         </div>
+        <label class="row-gap" style="cursor:pointer;font-size:13px;margin:4px 0">
+          <input type="checkbox" id="ca-auto-update" ${cfg.auto_update !== false ? 'checked' : ''} />
+          <span><strong>Atualização Automática pelo Servidor:</strong> manter o agente do cliente sempre na última versão sem precisar acessar o servidor local</span>
+        </label>
         <div class="row-gap">
           <button type="submit" class="btn btn-primary btn-sm">Salvar Configuração Remota</button>
           <button type="button" id="ca-test-db" class="btn btn-warning btn-sm">Testar Banco &amp; Listar Tabelas no Agente</button>
@@ -4146,6 +4265,7 @@ async function openConnectorAdminModal(company, connector) {
           db_password: document.getElementById('ca-pass').value || undefined,
           products_query: document.getElementById('ca-prod-sql').value,
           invoices_query: document.getElementById('ca-inv-sql').value,
+          auto_update: document.getElementById('ca-auto-update') ? document.getElementById('ca-auto-update').checked : true,
         }),
       });
       connector = res.connector;
@@ -4186,16 +4306,16 @@ async function openConnectorAdminModal(company, connector) {
     const dt6 = d6.toISOString().slice(0, 10);
     const templates = {
       produtos: isMy
-        ? 'SELECT codigo AS erp_code, descricao AS description, ncm, cest, cst AS cst_csosn, preco_venda AS sale_price, custo AS cost_price, estoque AS stock_qty FROM produtos LIMIT 5000'
-        : 'SELECT FIRST 5000 CODIGO AS erp_code, DESCRICAO AS description, NCM AS ncm, CEST AS cest, CST AS cst_csosn, PRECOVENDA AS sale_price, CUSTOFINAL AS cost_price, ESTDISPONIVEL AS stock_qty FROM PRODUTOS',
+        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, ncm AS NCM, cest AS CEST, cst AS CST, preco_venda AS PRECO_VENDA, custo AS CUSTO_FINAL, estoque AS ESTOQUE FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, PG.CODIGOBARRA AS CODBARRAS, P.CUSTOFINAL AS CUSTO_FINAL, P.PRPRATICADO AS PRECO_VENDA, P.ESTDISPONIVEL AS ESTOQUE, P.ATIVO AS ATIVO FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
       estoque: isMy
-        ? 'SELECT codigo AS erp_code, descricao AS description, ncm, estoque AS stock_qty, custo AS cost_price FROM produtos LIMIT 5000'
-        : 'SELECT FIRST 5000 PRODUTO AS erp_code, PRODUTO AS description, ESTDISPONIVEL AS stock_qty, CUSTOFINAL AS cost_price, PRPRATICADO AS sale_price FROM ESTOQUE',
-      compra_fiscal: `-- Compra Fiscal (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 NF AS nfe_number, CHAVE AS access_key, EMISSAO AS issued_at, FORNECEDOR AS supplier_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, CFOP AS cfop, CST AS cst_csosn, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value, VLICMS AS icms_value, VLST AS icms_st_value FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
-      compra_cupom: `-- Compra Cupom (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 DOC_ID AS nfe_number, DATA AS issued_at, FORNECEDOR AS supplier_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
-      venda_fiscal: `-- Venda Fiscal (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 NF AS nfe_number, CHAVE AS access_key, EMISSAO AS issued_at, CLIENTE AS dest_name, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, CFOP AS cfop, CST AS cst_csosn, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value, VLICMS AS icms_value, VLST AS icms_st_value FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
-      venda_cupom: `-- Venda Cupom (ultimos 6 anos: >= ${dt6})\nSELECT FIRST 5000 COO AS nfe_number, DATA AS issued_at, PRODUTO AS product_code, DESCRICAO AS description, NCM AS ncm, QTDE AS quantity, VLUNIT AS unit_value, VLTOTAL AS total_value FROM VENDAS_CUPOM WHERE DATA >= '${dt6}'`,
-      custom: 'SELECT FIRST 100 * FROM PRODUTOS',
+        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, estoque AS ESTOQUE_DISPONIVEL FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, P.ESTDISPONIVEL AS ESTOQUE_DISPONIVEL FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
+      compra_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      compra_cupom: `SELECT FIRST 5000 DOC_ID AS NUMERO_DOC, DATA AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
+      venda_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, CLIENTE AS CLIENTE, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      venda_cupom: `SELECT FIRST 5000 COO AS NUMERO_CUPOM, DATA AS DATA_EMISSAO, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM VENDAS_CUPOM WHERE DATA >= '${dt6}'`,
+      custom: 'SELECT FIRST 100 * FROM TESTPRODUTOGERAL',
     };
     document.getElementById('ca-sql-text').value = templates[role] || templates.custom;
     if (!document.getElementById('ca-sql-name').value) {

@@ -51,6 +51,7 @@ const {
   createCompanyConnector,
   updateCompanyConnector,
   updateConnectorDbConfig,
+  buildAgentReleaseInfo,
   buildRemoteConfigForAgent,
   regenerateConnectorToken,
   deleteCompanyConnector,
@@ -223,6 +224,7 @@ async function handleApi(req, res) {
           ok: true,
           connector: updated,
           remote_config: buildRemoteConfigForAgent(connector),
+          agent_release: buildAgentReleaseInfo(connector),
           scheduled_queries: scheduledQueries,
           company: { id: company.id, cnpj: company.cnpj, razao_social: company.razao_social },
         });

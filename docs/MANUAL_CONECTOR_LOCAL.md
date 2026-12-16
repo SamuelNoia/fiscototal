@@ -6,6 +6,8 @@ O **FiscoTotal Agent (`fiscototal-agent.exe`)** conecta o ERP da empresa (**EcoC
 - **Sem abrir portas no roteador e sem VPN**: funciona atrás de CGNAT, firewall e IP dinâmico.
 - **Administração Centralizada no Portal**: no agente você informa **apenas a URL e o Token**. Toda a configuração de banco (caminho `.fdb`, host, usuário, senha, pasta de XMLs, descoberta de tabelas, SQLs predefinidos e exportação para Excel) é feita direto no portal web do FiscoTotal!
 - **Serviço em Segundo Plano + Bandeja + Fila Offline SQLite**: roda oculto (sem CMD), fica na bandeja perto do relógio igual ao OpenVPN e guarda os dados tratados no SQLite local se a internet cair, sincronizando a cada **15 segundos**.
+- **Atualização Automática e Remota pelo Servidor (`v1.1.0+`)**: atualiza o próprio `.exe` automaticamente via HTTPS (ou sob comando de 1 clique no portal FiscoTotal) sem precisar acessar o servidor do cliente, preservando Token e fila SQLite.
+- **Varredura Recursiva de Pastas XML**: lê subpastas organizadas por **Ano / Mês / Série** (ex.: `C:\ecosis\nfe\Arquivos\04\NFe\Processos-Exportar\2026\12\Serie_002\0000`), ignorando arquivos XML auxiliares de protocolo/evento.
 - **Desinstalação Limpa**: na pasta `C:\FiscoTotal-Agent\` existe o arquivo `Desinstalar-FiscoTotal-Agent.bat` que encerra tudo, remove tarefas/atalho e apaga a própria pasta.
 
 ---
@@ -38,13 +40,21 @@ No portal do FiscoTotal, em **Empresas & SEFAZ → Conectores / Logs**, clique n
 
 ---
 
-## 3. Redundância (Múltiplos Conectores)
+## 3. Atualização do Agente no Cliente (Automática e Remota)
+
+1. **Automática pelo Servidor (Padrão na `v1.1.0+`)**: com a opção **Atualização Automática pelo Servidor** marcada em **Banco & SQLs**, o agente verifica a versão oficial a cada *heartbeat*, baixa o novo `.exe`, valida o cabeçalho Windows PE e reinicia o serviço automaticamente em segundo plano.
+2. **Remota com 1 Clique**: em **Empresas & SEFAZ → Conectores / Logs**, clique em **Atualizar Agente** na linha do conector Online para forçar a atualização imediata sem ir ao servidor do cliente.
+3. **Migração única da `v1.0.0` para `v1.1.0`**: caso o cliente ainda esteja na `v1.0.0`, clique em **Copiar Atualizador PowerShell** no portal e execute uma única vez no PowerShell (Administrador) do cliente — o Token e o banco SQLite são mantidos intactos.
+
+---
+
+## 4. Redundância (Múltiplos Conectores)
 
 Você pode cadastrar 2 ou mais conectores na mesma empresa (ex.: Servidor Principal + Caixa Backup) ou adicionar vários tokens na mesma máquina pelo botão **+ Adicionar Token** do agente. O FiscoTotal deduplica automaticamente pela chave de acesso da NF-e.
 
 ---
 
-## 4. Desinstalação Completa
+## 5. Desinstalação Completa
 
 Para remover completamente o agente do computador do cliente, execute como Administrador:
 ```text

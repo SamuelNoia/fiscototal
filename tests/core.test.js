@@ -488,4 +488,87 @@ test('AI assistant filters negative/zero stock accurately in snapshots and follo
   const zero = applyQuestionFilters(sample, 'quais desses estão com estoque zerado?');
   assert.equal(zero.length, 1);
   assert.equal(zero[0].CODIGO, '004822');
+
+  const allNeg1 = applyQuestionFilters(sample, 'produtos com estoque negativo, nesse retorno precisa vim codigo, descrição e estoque atual');
+  assert.equal(allNeg1.length, 2);
+
+  const allNeg2 = applyQuestionFilters(sample, 'liste os produtos com estoque negativo e liste com as quantidade atuais');
+  assert.equal(allNeg2.length, 2);
+});
+
+test('Connector maps PT-BR and BRL formatted SQL rows cleanly without NaN', () => {
+  const { mapRowsToErpProducts } = require('../src/services/connectorService');
+  const mapped = mapRowsToErpProducts([
+    {
+      CODIGO: '000020',
+      DESCRICAO: 'TRELICA TG-8 12 MTS',
+      CODBARRAS: '7890000000201',
+      VL_CUSTO_FINAL: 'R$ 1.250,40',
+      VL_PRECO_VENDA: 'R$ 1.890,90',
+      QTD_ESTOQUE: '-15,50',
+      ATIVO: 'SIM',
+    },
+    {
+      CODIGO: '000021',
+      DESCRICAO: 'PREGO 15 X 15',
+      ESTOQUE_DISPONIVEL: '1.050,00',
+    },
+  ]);
+
+  assert.equal(mapped.length, 2);
+  assert.equal(mapped[0].erp_code, '000020');
+  assert.equal(mapped[0].cost_price, 1250.4);
+  assert.equal(mapped[0].sale_price, 1890.9);
+  assert.equal(mapped[0].stock_qty, -15.5);
+  assert.equal(mapped[0].active_flag, 'S');
+  assert.equal(mapped[1].stock_qty, 1050);
+});
+
+test('Agent collectXmlFolder scans nested Year/Month/Series folders recursively and skips non-NFe XMLs', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { LocalQueueStore } = require('../agent/src/localStore');
+  const { collectXmlFolder } = require('../agent/src/adapters/erpAdapter');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fiscototal-xml-nested-'));
+  const serieA = path.join(tmpRoot, '2026', '12', 'Serie_002', '0000');
+  const serieB = path.join(tmpRoot, '2025', '11', 'Serie_001', '0000');
+  fs.mkdirSync(serieA, { recursive: true });
+  fs.mkdirSync(serieB, { recursive: true });
+
+  fs.writeFileSync(path.join(serieA, 'nfe1.xml'), '<nfeProc><NFe><infNFe Id="NFe1"></infNFe></NFe></nfeProc>', 'utf8');
+  fs.writeFileSync(path.join(serieA, 'evento-sit.xml'), '<retConsSitNFe><cStat>100</cStat></retConsSitNFe>', 'utf8');
+  fs.writeFileSync(path.join(serieB, 'nfe2.xml'), '<nfeProc><NFe><infNFe Id="NFe2"></infNFe></NFe></nfeProc>', 'utf8');
+
+  const store = new LocalQueueStore(path.join(tmpRoot, 'queue.db'));
+  const cfg = { xmlFolder: { enabled: true, path: tmpRoot, maxPerCycle: 1 } };
+
+  // Cycle 1 queues 1st NFe (2026/12 first) and skips auxiliary -sit.xml
+  assert.equal(collectXmlFolder(cfg, store), 1);
+  // Cycle 2 advances past already-seen 2026/12 NFe and queues 2025/11 NFe
+  assert.equal(collectXmlFolder(cfg, store), 1);
+  // Cycle 3 finds nothing new
+  assert.equal(collectXmlFolder(cfg, store), 0);
+  assert.equal(store.getPendingCount(), 2);
+
+  if (store.db) store.db.close();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test('Agent self-update version comparison and release metadata work accurately', () => {
+  const { compareSemver, buildAgentReleaseInfo, LATEST_AGENT_VERSION } = require('../src/services/connectorService');
+  const { compareSemver: agentSemver } = require('../agent/src/index');
+
+  assert.equal(compareSemver('1.1.0', '1.0.0'), 1);
+  assert.equal(compareSemver('1.1.0', '1.1.0'), 0);
+  assert.equal(compareSemver('1.0.9', '1.1.0'), -1);
+  assert.equal(agentSemver('v1.2.0', '1.1.0'), 1);
+
+  const relDefault = buildAgentReleaseInfo({ db_config: {} });
+  assert.equal(relDefault.latest_version, LATEST_AGENT_VERSION);
+  assert.equal(relDefault.auto_update, true);
+
+  const relDisabled = buildAgentReleaseInfo({ db_config: { auto_update: false } });
+  assert.equal(relDisabled.auto_update, false);
 });

@@ -350,7 +350,46 @@ async function runDeterministicQuery(question, companyIds) {
     };
   }
 
-  // 5. Products / Sales by product using PostgreSQL Full-Text Search ('portuguese') + fallback
+  // 5. Direct stock filter (negative / zero / positive stock) on synced ERP catalog
+  if (/\b(estoque|negativo|negativos|zerado|zerados|sem\s+estoque)\b/i.test(lower)) {
+    const kws = extractSearchKeywords(q);
+    if (kws.length === 0) {
+      let cond = 'TRUE';
+      let label = 'Estoque Atual dos Produtos ERP';
+      if (/\b(negativo|negativos)\b/i.test(lower)) {
+        cond = 'COALESCE(p.stock_qty, 0) < 0';
+        label = 'Produtos com Estoque Negativo (Cadastro ERP)';
+      } else if (/\b(zerado|zerados|sem\s+estoque)\b/i.test(lower)) {
+        cond = 'COALESCE(p.stock_qty, 0) = 0';
+        label = 'Produtos com Estoque Zerado (Cadastro ERP)';
+      } else if (/\b(positivo|positivos|com\s+estoque)\b/i.test(lower)) {
+        cond = 'COALESCE(p.stock_qty, 0) > 0';
+        label = 'Produtos com Estoque Positivo (Cadastro ERP)';
+      }
+      const sql = `
+        SELECT
+          p.erp_code AS codigo,
+          p.description AS descricao,
+          COALESCE(p.stock_qty, 0)::numeric(14,2) AS estoque_atual,
+          COALESCE(p.sale_price, 0)::numeric(14,2) AS preco_venda
+        FROM company_erp_products p
+        WHERE p.company_id = ANY($1::int[])
+          AND ${cond}
+        ORDER BY p.stock_qty ASC, p.description ASC
+        LIMIT 150`;
+      const r = await query(sql, [companyIds]);
+      if (r.rows.length > 0) {
+        return {
+          matched: true,
+          title: label,
+          sql: sql.trim(),
+          rows: r.rows,
+        };
+      }
+    }
+  }
+
+  // 6. Products / Sales by product using PostgreSQL Full-Text Search ('portuguese') + fallback
   if (/\b(produto|produtos|vendid|venda|vendas|item|itens|estoque|telha|parafuso|vergalh)\b/i.test(lower)) {
     const quoted = q.match(/["']([^"']+)["']/);
     const kws = extractSearchKeywords(q);
@@ -450,6 +489,12 @@ function extractSearchKeywords(question) {
     'empresa', 'dados', 'tabela', 'comparativo', 'estoque', 'negativo', 'negativos',
     'zerado', 'zerados', 'positivo', 'positivos', 'nja', 'na', 'no', 'do', 'da', 'de', 'em',
     'desses', 'destes', 'deles', 'delas', 'dessa', 'desta', 'agora', 'apenas', 'somente',
+    'codigo', 'codigos', 'descricao', 'descricoes', 'nome', 'nomes', 'preco', 'precos',
+    'valor', 'valores', 'custo', 'custos', 'quantidade', 'quantidades', 'qtd', 'qtde',
+    'saldo', 'saldos', 'atual', 'atuais', 'disponivel', 'disponiveis', 'retorno', 'retorne',
+    'retornar', 'precisa', 'preciso', 'vim', 'vir', 'traga', 'trazer', 'exiba', 'exibir',
+    'mostrar', 'coluna', 'colunas', 'campo', 'campos', 'ativo', 'ativos', 'inativo',
+    'inativos', 'cadastrado', 'cadastrados', 'cadastro', 'relatorio', 'ordem', 'ordenado',
   ]);
   return qNorm
     .replace(/[?!.,;:'"]/g, ' ')
@@ -524,18 +569,7 @@ async function searchCachedSnapshots(question, companyIds) {
       .replace(/[\u0300-\u036f]/g, '');
 
   const qNorm = normalizeStr(question);
-  const stopWords = new Set([
-    'quais', 'qual', 'que', 'sao', 'produto', 'produtos', 'item', 'itens',
-    'venda', 'vendas', 'vendido', 'vendidos', 'compra', 'compras', 'comprado',
-    'comprados', 'com', 'sem', 'por', 'para', 'dos', 'das', 'nos', 'nas',
-    'mais', 'menos', 'mostre', 'liste', 'listar', 'buscar', 'todos', 'todas',
-    'tem', 'nesse', 'neste', 'mes', 'empresa', 'dados', 'tabela', 'comparativo',
-  ]);
-  const keywords = qNorm
-    .replace(/[?!.,;:'"]/g, ' ')
-    .split(/\s+/)
-    .filter((w) => w.length >= 3 && !stopWords.has(w))
-    .map((w) => (w.length >= 5 ? w.replace(/oes$/i, 'ao').replace(/s$/i, '') : w));
+  const keywords = extractSearchKeywords(question);
 
   // First try matching rows by keywords across all synced snapshots
   for (const snap of snapRes.rows) {
@@ -552,6 +586,27 @@ async function searchCachedSnapshots(question, companyIds) {
         return {
           matched: true,
           title: `Dados de "${snap.dataset_name}" (coletado em ${new Date(snap.collected_at).toLocaleString('pt-BR')})`,
+          sql: `-- Snapshot sincronizado no FiscoTotal: ${snap.dataset_name} (${snap.row_count} linhas totais)`,
+          rows: filtered.slice(0, 150),
+          sourceLabel: `Snapshot SQL (${snap.dataset_name})`,
+        };
+      }
+    }
+  }
+
+  // Next, if question asks about stock without specific item keywords, check snapshots containing stock columns
+  if (keywords.length === 0 && /\b(estoque|negativo|negativos|zerado|zerados|positivo|positivos)\b/i.test(qNorm)) {
+    for (const snap of snapRes.rows) {
+      const snapRows = Array.isArray(snap.rows) ? snap.rows : [];
+      if (snapRows.length === 0) continue;
+      const keys = Object.keys(snapRows[0] || {});
+      const hasStock = keys.some((k) => /estoque|estdisponivel|qtd_estoque|stock_qty|saldo/i.test(k));
+      if (!hasStock) continue;
+      const filtered = applyQuestionFilters(snapRows, question);
+      if (filtered.length > 0) {
+        return {
+          matched: true,
+          title: `Dataset "${snap.dataset_name}" (coletado em ${new Date(snap.collected_at).toLocaleString('pt-BR')})`,
           sql: `-- Snapshot sincronizado no FiscoTotal: ${snap.dataset_name} (${snap.row_count} linhas totais)`,
           rows: filtered.slice(0, 150),
           sourceLabel: `Snapshot SQL (${snap.dataset_name})`,
@@ -794,6 +849,17 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
   }
 
   const columns = rows.length > 0 ? Object.keys(rows[0]) : [];
+  if (rows.length === 0) {
+    return {
+      answer: `${title} (${sourceLabel}): nenhum registro atendeu ao filtro solicitado (ex.: verifique se existem itens ativos com estoque negativo nos dados sincronizados).`,
+      sql: sqlUsed,
+      columns: [],
+      rows: [],
+      engine: ollama.online && ollama.modelInstalled ? ollama.provider || 'ollama' : 'local_analytical',
+      model: ollama.model,
+    };
+  }
+
   let answer = `${title} (${sourceLabel}): encontrados ${rows.length} registro(s).`;
 
   if (ollama.online && ollama.modelInstalled) {
@@ -803,13 +869,13 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
         .map((m) => `${m.role === 'user' ? 'Contador' : 'Assistente'}: ${String(m.text || '').slice(0, 350)}`)
         .join('\n');
       const sample = JSON.stringify(rows.slice(0, 50));
-      const analysisPrompt = `Você é um auditor fiscal/contábil brasileiro conversando com o contador no sistema FiscoTotal (${sourceLabel}).
+      const analysisPrompt = `Você é um auditor fiscal/contábil brasileiro conversando em Português do Brasil com o contador no sistema FiscoTotal (${sourceLabel}).
 ${recentHistory ? `Histórico recente da conversa:\n${recentHistory}\n` : ''}
 Pergunta atual do contador: "${question}"
 Dados exatos filtrados (${rows.length} linhas):
 ${sample}
 
-Responda de forma direta e exata à pergunta do contador usando APENAS os dados acima. Se houver filtros (como estoque negativo, NCM, valores), destaque exatamente os itens que atendem à condição. Não invente números.`;
+Responda sempre em Português do Brasil e formate valores monetários em Real Brasileiro (R$ 1.234,56). Liste de forma direta e exata os registros acima que atendem à pergunta do contador, sem inventar números.`;
       answer = await callOllamaGenerate(analysisPrompt);
       return { answer, sql: sqlUsed, columns, rows, engine: ollama.provider || 'ollama', model: ollama.model };
     } catch (llmErr) {

@@ -6,6 +6,30 @@ const { parseNFeXml } = require('../utils/xmlParser');
 const { cleanDigits, encryptBuffer, decryptBuffer } = require('../utils/crypto');
 const { ingestParsedNFe } = require('./invoiceService');
 
+const LATEST_AGENT_VERSION = process.env.LATEST_AGENT_VERSION || '1.1.0';
+const AGENT_DOWNLOAD_URL =
+  process.env.AGENT_DOWNLOAD_URL ||
+  'https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe';
+
+function compareSemver(a, b) {
+  const pa = String(a || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i += 1) {
+    if ((pa[i] || 0) > (pb[i] || 0)) return 1;
+    if ((pa[i] || 0) < (pb[i] || 0)) return -1;
+  }
+  return 0;
+}
+
+function buildAgentReleaseInfo(c) {
+  const cfg = (c && c.db_config) || {};
+  return {
+    latest_version: LATEST_AGENT_VERSION,
+    download_url: AGENT_DOWNLOAD_URL,
+    auto_update: cfg.auto_update !== false,
+  };
+}
+
 function encryptSecret(plain) {
   if (!plain) return '';
   return encryptBuffer(Buffer.from(String(plain), 'utf8'));
@@ -48,6 +72,8 @@ function sanitizeConnector(c) {
     last_heartbeat_at: c.last_heartbeat_at,
     last_sync_at: c.last_sync_at,
     agent_version: c.agent_version,
+    latest_agent_version: LATEST_AGENT_VERSION,
+    update_available: Boolean(c.agent_version && compareSemver(LATEST_AGENT_VERSION, c.agent_version) > 0),
     hostname: c.hostname,
     local_ip: c.local_ip,
     queue_pending: c.queue_pending || 0,
@@ -60,6 +86,7 @@ function sanitizeConnector(c) {
       has_db_password: Boolean(cfg.db_password_enc),
       products_query: cfg.products_query || '',
       invoices_query: cfg.invoices_query || '',
+      auto_update: cfg.auto_update !== false,
     },
     discovered_tables: Array.isArray(c.discovered_tables) ? c.discovered_tables : [],
     notes: c.notes || '',
@@ -110,6 +137,8 @@ async function listCompanyConnectors(companyId) {
     connectors: connRes.rows.map(sanitizeConnector),
     logs: logsRes.rows,
     erp_products_count: prodRes.rows[0]?.total || 0,
+    latest_agent_version: LATEST_AGENT_VERSION,
+    agent_download_url: AGENT_DOWNLOAD_URL,
   };
 }
 
@@ -489,6 +518,7 @@ async function updateConnectorDbConfig({ companyId, connectorId, erp_type, dbCon
     db_password_enc: dbConfig.db_password ? encryptSecret(dbConfig.db_password) : prevCfg.db_password_enc || '',
     products_query: dbConfig.products_query !== undefined ? String(dbConfig.products_query).trim() : prevCfg.products_query || '',
     invoices_query: dbConfig.invoices_query !== undefined ? String(dbConfig.invoices_query).trim() : prevCfg.invoices_query || '',
+    auto_update: dbConfig.auto_update !== undefined ? Boolean(dbConfig.auto_update) : prevCfg.auto_update !== false,
   };
 
   const upd = await query(
@@ -504,12 +534,30 @@ async function updateConnectorDbConfig({ companyId, connectorId, erp_type, dbCon
 }
 
 async function enqueueConnectorCommand({ companyId, connectorId, commandType, payload = {}, actor }) {
+  const finalPayload =
+    commandType === 'update_agent'
+      ? {
+          download_url: payload.download_url || AGENT_DOWNLOAD_URL,
+          target_version: payload.target_version || LATEST_AGENT_VERSION,
+          ...payload,
+        }
+      : payload;
   const res = await query(
     `INSERT INTO connector_commands (company_id, connector_id, command_type, payload, status, created_by)
      VALUES ($1, $2, $3, $4::jsonb, 'pending', $5)
      RETURNING *`,
-    [companyId, connectorId, commandType, JSON.stringify(payload), actor ? actor.id : null]
+    [companyId, connectorId, commandType, JSON.stringify(finalPayload), actor ? actor.id : null]
   );
+  if (commandType === 'update_agent') {
+    await writeConnectorLog({
+      connectorId,
+      companyId,
+      level: 'info',
+      eventType: 'AGENT_UPDATE_REQUESTED',
+      message: `Atualização remota do agente solicitada pelo portal (alvo: v${finalPayload.target_version}).`,
+      details: finalPayload,
+    });
+  }
   return res.rows[0];
 }
 
@@ -566,26 +614,40 @@ function pickField(row, candidates, fallback = '') {
   return fallback;
 }
 
+function parseBrNumber(val, fallback = 0) {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : fallback;
+  let s = String(val ?? '').trim();
+  if (!s) return fallback;
+  s = s.replace(/R\$\s*/gi, '').replace(/%/g, '').replace(/\s+/g, '');
+  if (s.includes(',')) {
+    s = s.replace(/\./g, '').replace(',', '.');
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 function mapRowsToErpProducts(rows) {
   return rows
     .map((r) => {
-      const code = String(pickField(r, ['erp_code', 'codigo', 'produto', 'codprod', 'id'])).trim();
+      const code = String(pickField(r, ['erp_code', 'codigo', 'cod_produto', 'produto', 'codprod', 'id'])).trim();
       if (!code) return null;
-      const desc = String(pickField(r, ['description', 'descricao', 'nome', 'produto_nome'], code)).trim();
+      const desc = String(pickField(r, ['description', 'descricao', 'desc_produto', 'nome', 'produto_nome'], code)).trim();
+      const rawActive = String(pickField(r, ['active_flag', 'ativo', 'situacao'], 'S')).trim().toUpperCase();
+      const activeFlag = rawActive === 'NAO' || rawActive === 'NÃO' || rawActive === 'N' || rawActive === '0' ? 'N' : 'S';
       return {
         erp_code: code,
-        ean_gtin: String(pickField(r, ['ean_gtin', 'ean', 'codbarras', 'gtin', 'ean13'], '')).trim(),
+        ean_gtin: String(pickField(r, ['ean_gtin', 'ean', 'codbarras', 'codigobarra', 'cod_barras', 'codigo_barras', 'gtin', 'ean13'], '')).trim(),
         description: desc,
-        ncm: String(pickField(r, ['ncm', 'codncm'], '')).trim(),
+        ncm: String(pickField(r, ['ncm', 'codncm', 'clasfiscal', 'classificacaofiscal'], '')).trim(),
         cest: String(pickField(r, ['cest'], '')).trim(),
         cst_csosn: String(pickField(r, ['cst_csosn', 'cst', 'csosn'], '')).trim(),
         cfop_default: String(pickField(r, ['cfop_default', 'cfop'], '')).trim(),
         c_class_trib: String(pickField(r, ['c_class_trib', 'classtrib'], '')).trim(),
-        unit: String(pickField(r, ['unit', 'unidade', 'un'], 'UN')).trim(),
-        sale_price: Number(pickField(r, ['sale_price', 'prpraticado', 'precovenda', 'preco', 'valor_venda'], 0)),
-        cost_price: Number(pickField(r, ['cost_price', 'custofinal', 'custofabrica', 'custo'], 0)),
-        stock_qty: Number(pickField(r, ['stock_qty', 'estdisponivel', 'estoque', 'saldo', 'qtde'], 0)),
-        active_flag: String(pickField(r, ['active_flag', 'ativo'], 'S')).trim(),
+        unit: String(pickField(r, ['unit', 'unidade', 'und', 'un'], 'UN')).trim(),
+        sale_price: parseBrNumber(pickField(r, ['sale_price', 'vl_preco_venda', 'vl_venda', 'preco_venda', 'prpraticado', 'precovenda', 'preco', 'valor_venda'], 0)),
+        cost_price: parseBrNumber(pickField(r, ['cost_price', 'vl_custo_final', 'custo_final', 'custofinal', 'vl_custo_fab', 'custo_fabrica', 'custofabrica', 'custo'], 0)),
+        stock_qty: parseBrNumber(pickField(r, ['stock_qty', 'estoque_disponivel', 'qtd_estoque', 'estoque_atual', 'estdisponivel', 'estoque', 'saldo', 'qtde'], 0)),
+        active_flag: activeFlag,
       };
     })
     .filter(Boolean);
@@ -612,9 +674,9 @@ async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, row
     for (let idx = 0; idx < rows.length; idx += 1) {
       const r = rows[idx];
       const rawXml = String(pickField(r, ['raw_xml', 'xml'], '')).trim();
-      const rawKey = cleanDigits(pickField(r, ['access_key', 'chave', 'chavenfe', 'chnfe'], ''));
-      const docNum = String(pickField(r, ['nfe_number', 'numero', 'nf', 'cupom', 'coo', 'doc_id', 'documento'], `D${idx + 1}`)).trim();
-      const issuedAt = pickField(r, ['issued_at', 'data', 'emissao', 'dtemissao', 'dtmov'], new Date().toISOString());
+      const rawKey = cleanDigits(pickField(r, ['access_key', 'chave_nfe', 'chave_acesso', 'chave', 'chavenfe', 'chnfe'], ''));
+      const docNum = String(pickField(r, ['nfe_number', 'numero_nf', 'numero_doc', 'numero_cupom', 'numero', 'nf', 'cupom', 'coo', 'doc_id', 'documento'], `D${idx + 1}`)).trim();
+      const issuedAt = pickField(r, ['issued_at', 'data_emissao', 'data', 'emissao', 'dtemissao', 'dtmov'], new Date().toISOString());
       const dateTag = String(issuedAt).slice(0, 10).replace(/\D/g, '');
       const syntheticKey =
         rawKey.length === 44
@@ -635,35 +697,35 @@ async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, row
       }
 
       const doc = grouped.get(syntheticKey);
-      const qty = Number(pickField(r, ['quantity', 'quantidade', 'qtde', 'qtd'], 1));
-      const totalVal = Number(pickField(r, ['total_value', 'valor_total', 'vltotal', 'valor', 'total'], 0));
-      const unitVal = Number(pickField(r, ['unit_value', 'valor_unitario', 'vlunit'], qty > 0 ? totalVal / qty : totalVal));
+      const qty = parseBrNumber(pickField(r, ['quantity', 'quantidade', 'qtd_item', 'qtde', 'qtd'], 1), 1);
+      const totalVal = parseBrNumber(pickField(r, ['total_value', 'vl_total', 'valor_total', 'vltotal', 'valor', 'total'], 0));
+      const unitVal = parseBrNumber(pickField(r, ['unit_value', 'vl_unitario', 'valor_unitario', 'vlunit'], qty > 0 ? totalVal / qty : totalVal));
 
       doc.items.push({
         item_number: doc.items.length + 1,
-        product_code: String(pickField(r, ['product_code', 'erp_code', 'codigo', 'produto'], '')).slice(0, 80),
-        ean_gtin: String(pickField(r, ['ean_gtin', 'ean', 'codbarras', 'gtin'], 'SEM GTIN')).slice(0, 30),
-        description: String(pickField(r, ['description', 'descricao', 'produto_nome'], `Item ${docNum}`)).slice(0, 255),
+        product_code: String(pickField(r, ['product_code', 'erp_code', 'cod_produto', 'codigo', 'produto'], '')).slice(0, 80),
+        ean_gtin: String(pickField(r, ['ean_gtin', 'ean', 'codbarras', 'codigobarra', 'cod_barras', 'gtin'], 'SEM GTIN')).slice(0, 30),
+        description: String(pickField(r, ['description', 'descricao', 'desc_produto', 'produto_nome'], `Item ${docNum}`)).slice(0, 255),
         ncm: cleanDigits(pickField(r, ['ncm', 'codncm'], '')),
         cfop: cleanDigits(pickField(r, ['cfop'], operationType === 'saida' ? '5102' : '1102')),
         cst_csosn: cleanDigits(pickField(r, ['cst_csosn', 'cst', 'csosn'], '')),
-        unit: String(pickField(r, ['unit', 'unidade', 'un'], 'UN')).slice(0, 12),
+        unit: String(pickField(r, ['unit', 'unidade', 'und', 'un'], 'UN')).slice(0, 12),
         quantity: qty,
         unit_value: unitVal,
         total_value: totalVal,
-        discount_value: Number(pickField(r, ['discount_value', 'desconto'], 0)),
-        icms_value: Number(pickField(r, ['icms_value', 'icms', 'vlicms'], 0)),
-        icms_st_bc: Number(pickField(r, ['icms_st_bc', 'bc_st'], 0)),
-        icms_st_rate: Number(pickField(r, ['icms_st_rate', 'aliq_st'], 0)),
-        icms_st_value: Number(pickField(r, ['icms_st_value', 'icms_st', 'vlst'], 0)),
-        ipi_value: Number(pickField(r, ['ipi_value', 'ipi'], 0)),
-        pis_value: Number(pickField(r, ['pis_value', 'pis'], 0)),
-        cofins_value: Number(pickField(r, ['cofins_value', 'cofins'], 0)),
+        discount_value: parseBrNumber(pickField(r, ['discount_value', 'vl_desconto', 'desconto'], 0)),
+        icms_value: parseBrNumber(pickField(r, ['icms_value', 'vl_icms', 'icms', 'vlicms'], 0)),
+        icms_st_bc: parseBrNumber(pickField(r, ['icms_st_bc', 'vl_bc_st', 'bc_st'], 0)),
+        icms_st_rate: parseBrNumber(pickField(r, ['icms_st_rate', 'aliq_st'], 0)),
+        icms_st_value: parseBrNumber(pickField(r, ['icms_st_value', 'vl_icms_st', 'icms_st', 'vlst'], 0)),
+        ipi_value: parseBrNumber(pickField(r, ['ipi_value', 'vl_ipi', 'ipi'], 0)),
+        pis_value: parseBrNumber(pickField(r, ['pis_value', 'vl_pis', 'pis'], 0)),
+        cofins_value: parseBrNumber(pickField(r, ['cofins_value', 'vl_cofins', 'cofins'], 0)),
         ibscbs_cst: String(pickField(r, ['ibscbs_cst'], '')),
         c_class_trib: String(pickField(r, ['c_class_trib', 'classtrib'], '')),
-        ibscbs_bc: Number(pickField(r, ['ibscbs_bc'], 0)),
-        ibs_value: Number(pickField(r, ['ibs_value', 'ibs'], 0)),
-        cbs_value: Number(pickField(r, ['cbs_value', 'cbs'], 0)),
+        ibscbs_bc: parseBrNumber(pickField(r, ['ibscbs_bc', 'vl_bc_ibscbs'], 0)),
+        ibs_value: parseBrNumber(pickField(r, ['ibs_value', 'vl_ibs', 'ibs'], 0)),
+        cbs_value: parseBrNumber(pickField(r, ['cbs_value', 'vl_cbs', 'cbs'], 0)),
       });
     }
 
@@ -834,6 +896,10 @@ module.exports = {
   hashConnectorToken,
   generateConnectorToken,
   computeConnectorStatus,
+  LATEST_AGENT_VERSION,
+  AGENT_DOWNLOAD_URL,
+  compareSemver,
+  buildAgentReleaseInfo,
   buildRemoteConfigForAgent,
   listCompanyConnectors,
   createCompanyConnector,
@@ -853,6 +919,8 @@ module.exports = {
   saveConnectorQuery,
   deleteConnectorQuery,
   getDueScheduledQueries,
+  parseBrNumber,
+  mapRowsToErpProducts,
   ingestConnectorQuerySnapshot,
   getQuerySnapshot,
 };

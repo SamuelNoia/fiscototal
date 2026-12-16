@@ -58,6 +58,115 @@ function isPackagedExe() {
   return exe !== 'node' && exe !== 'node.exe';
 }
 
+function compareSemver(a, b) {
+  const pa = String(a || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0.0.0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i += 1) {
+    if ((pa[i] || 0) > (pb[i] || 0)) return 1;
+    if ((pa[i] || 0) < (pb[i] || 0)) return -1;
+  }
+  return 0;
+}
+
+let selfUpdateInProgress = false;
+let lastAutoUpdateAttemptMs = 0;
+
+async function performSelfUpdate({ downloadUrl, targetVersion, store, config, force = false, onBeforeExit = null }) {
+  if (selfUpdateInProgress) {
+    return { started: false, reason: 'Atualização já em andamento.' };
+  }
+  if (process.platform !== 'win32' || !isPackagedExe()) {
+    throw new Error('Auto-atualização disponível apenas no executável Windows (.exe) instalado no cliente.');
+  }
+  if (!force) {
+    if (compareSemver(targetVersion, pkg.version) <= 0) {
+      return { started: false, reason: 'Agente já está na versão mais recente.' };
+    }
+    if (Date.now() - lastAutoUpdateAttemptMs < 10 * 60 * 1000) {
+      return { started: false, reason: 'Aguardando intervalo de segurança entre tentativas automáticas.' };
+    }
+    lastAutoUpdateAttemptMs = Date.now();
+  }
+
+  const url =
+    String(downloadUrl || '').trim() ||
+    'https://github.com/SamuelNoia/fiscototal/releases/download/agent-latest/fiscototal-agent.exe';
+
+  selfUpdateInProgress = true;
+  try {
+    const exePath = process.execPath;
+    const baseDir = path.dirname(exePath);
+    const newExePath = path.join(baseDir, 'fiscototal-agent.new.exe');
+    const updaterBatPath = path.join(baseDir, 'Atualizar-FiscoTotal-Agent.bat');
+
+    store.log('info', `Baixando atualização do agente (v${pkg.version} -> v${targetVersion || 'latest'})...`);
+    const res = await fetch(url, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(180000),
+    });
+    if (!res.ok) {
+      throw new Error(`Falha no download do novo agente (HTTP ${res.status}).`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 5 * 1024 * 1024 || buf[0] !== 0x4d || buf[1] !== 0x5a) {
+      throw new Error('Arquivo baixado inválido ou incompleto (cabeçalho Windows PE ausente).');
+    }
+
+    fs.writeFileSync(newExePath, buf);
+
+    const batContent = [
+      '@echo off',
+      'timeout /t 2 /nobreak >nul',
+      'taskkill /F /IM fiscototal-agent.exe >nul 2>&1',
+      'timeout /t 2 /nobreak >nul',
+      `move /Y "${newExePath}" "${exePath}" >nul 2>&1`,
+      'if errorlevel 1 (',
+      '  timeout /t 3 /nobreak >nul',
+      `  copy /Y "${newExePath}" "${exePath}" >nul 2>&1`,
+      `  del /F /Q "${newExePath}" >nul 2>&1`,
+      ')',
+      'schtasks /Run /TN "FiscoTotal-Agent-Service" >nul 2>&1',
+      'if errorlevel 1 (',
+      `  start "" /B "${exePath}" --bg-daemon`,
+      ')',
+      '',
+    ].join('\r\n');
+    fs.writeFileSync(updaterBatPath, batContent, 'utf8');
+
+    store.log('info', `Download concluído (${(buf.length / (1024 * 1024)).toFixed(1)} MB). Reiniciando serviço com nova versão...`);
+    await postJson(config, '/api/connector/heartbeat', {
+      agent_version: pkg.version,
+      hostname: os.hostname(),
+      local_ip: getLocalIp(),
+      queue_pending: store.getPendingCount(),
+      level: 'info',
+      message: `Agente baixou nova versão (v${targetVersion || 'latest'}) e está reiniciando automaticamente.`,
+    }).catch(() => {});
+
+    if (typeof onBeforeExit === 'function') {
+      await onBeforeExit();
+    }
+
+    const child = spawn('cmd.exe', ['/c', updaterBatPath], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    child.unref();
+    setTimeout(() => process.exit(0), 600);
+
+    return {
+      started: true,
+      previous_version: pkg.version,
+      target_version: targetVersion || 'latest',
+      bytes: buf.length,
+    };
+  } catch (err) {
+    selfUpdateInProgress = false;
+    throw err;
+  }
+}
+
 function getBaseDir() {
   if (isPackagedExe()) {
     return path.dirname(process.execPath);
@@ -383,6 +492,28 @@ async function runSyncCycle(config, store, status = {}, configPath = null) {
           const sqlRes = await executeReadOnlySql(config, cmd.payload && cmd.payload.sql_text);
           result = sqlRes;
           store.log('info', `Consulta SQL executada: ${sqlRes.total_returned} linha(s) retornada(s).`);
+        } else if (cmd.command_type === 'update_agent') {
+          const payload = cmd.payload || {};
+          await performSelfUpdate({
+            downloadUrl: payload.download_url,
+            targetVersion: payload.target_version,
+            store,
+            config,
+            force: true,
+            onBeforeExit: async () => {
+              await postJson(config, `/api/connector/commands/${cmd.id}/ack`, {
+                status: 'done',
+                result: {
+                  processed_at: new Date().toISOString(),
+                  host: os.hostname(),
+                  previous_version: pkg.version,
+                  target_version: payload.target_version || 'latest',
+                  message: 'Download validado. Agente reiniciando com a nova versão.',
+                },
+              });
+            },
+          });
+          return;
         }
         await postJson(config, `/api/connector/commands/${cmd.id}/ack`, {
           status: 'done',
@@ -394,6 +525,27 @@ async function runSyncCycle(config, store, status = {}, configPath = null) {
           status: 'error',
           result: { error: cmdErr.message },
         });
+      }
+    }
+
+    if (
+      hbRes &&
+      hbRes.agent_release &&
+      hbRes.agent_release.auto_update !== false &&
+      isPackagedExe() &&
+      process.platform === 'win32' &&
+      compareSemver(hbRes.agent_release.latest_version, pkg.version) > 0
+    ) {
+      try {
+        await performSelfUpdate({
+          downloadUrl: hbRes.agent_release.download_url,
+          targetVersion: hbRes.agent_release.latest_version,
+          store,
+          config,
+          force: false,
+        });
+      } catch (updErr) {
+        store.log('error', `Falha na auto-atualização para v${hbRes.agent_release.latest_version}: ${updErr.message}`);
       }
     }
     status.connected = true;
@@ -729,6 +881,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  compareSemver,
+  performSelfUpdate,
   runSyncCycle,
   discoverInstances,
   runSetup,

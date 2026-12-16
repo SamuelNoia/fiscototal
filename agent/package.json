@@ -1,6 +1,6 @@
 {
   "name": "fiscototal-agent",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Agente Conector Local FiscoTotal com fila offline em SQLite e sincronização HTTPS a cada 15s (EcoCentauro Firebird, Eptus MySQL, Pasta XML)",
   "main": "src/index.js",
   "scripts": {

@@ -2,7 +2,7 @@
   <img src="public/logo.svg" width="56" alt="FiscoTotal Logo" />
 </p>
 
-# FiscoTotal (v1.1.0)
+# FiscoTotal (v1.4.0)
 
 Plataforma corporativa de captura automática de NF-e emitidas contra seus CNPJs (estilo **Qive**), motor configurável de regras de negócio fiscais, **Kanban contábil de divergências**, painel de operação interna da empresa, histórico imutável de alterações (antes x depois), rankings gerenciais e integração com ERP via XML, PDF (DANFE completo com Reforma Tributária IBS/CBS/IS) e Webhook.
 
@@ -29,7 +29,12 @@ flowchart LR
 
 - **Captura de NF-e emitidas para os CNPJs**:
   - Integração nativa **SEFAZ `NFeDistribuicaoDFe`** (SOAP 1.2 + mTLS com Certificado Digital A1 `.pfx`, controle automático de `ultNSU` / `maxNSU` e descompactação `docZip`).
-  - Importação manual/em lote de arquivos `.xml` de NF-e.
+  - Importação manual/em lote de arquivos `.xml` de NF-e e NFC-e.
+  - **Conector Local Autônomo (`FiscoTotal Agent` Windows `.exe`)**:
+    - Conecta **EcoCentauro (Firebird)**, **Eptus (MySQL)** e **Pastas Locais de XML** (com varredura recursiva automática de subpastas por **Ano / Mês / Série**, ex.: `Processos-Exportar\2026\12\Serie_002\0000`) via **HTTPS de saída (443)** sem abrir portas e sem VPN.
+    - **Auto-Update Remoto pelo Servidor**: atualiza o executável do cliente automaticamente em segundo plano (ou com 1 clique no botão **Atualizar Agente** do portal), sem precisar acessar o servidor do cliente.
+    - **SQLs Predefinidos & Sincronização Agendada**: consultas remotas para Produtos, Estoque Atual, Compra/Venda Fiscal e Cupom em **Português do Brasil** e **Real Brasileiro (`R$`)**, com exportação direta para Excel (`.csv`).
+  - **Assistente Contábil IA (Ollama Local ou Cloud)**: auditoria conversacional em Português do Brasil sobre compras, vendas, estoque negativo/zerado, NCMs, ICMS-ST e Reforma Tributária (IBS/CBS), com exportação de relatórios em PDF.
   - Simulador embutido de NF-e para homologação e treinamento.
 - **Separação clara entre Painel do Contador e Painel de Operação Interna**:
   - **Contador**: cadastra empresas (CNPJs), configura regras de negócio por empresa, cadastra usuários da empresa e libera estritamente os CNPJs aos quais o próprio contador tem acesso, analisa e corrige notas no **Kanban Fiscal**.
@@ -162,7 +167,8 @@ Na primeira inicialização com banco vazio, o FiscoTotal cria apenas as duas co
 - [Arquitetura e Referência da API](docs/ARQUITETURA_E_API.md)
 - [Manual de Operação e Utilização](docs/MANUAL_OPERACAO_E_UTILIZACAO.md)
 - [Manual do Usuário (Operação Interna)](docs/MANUAL_USUARIO.md)
-- [Manual do Contador](docs/MANUAL_CONTADOR.md)
+- [Manual do Contador (inclui Instalação e Auto-Update do Agente)](docs/MANUAL_CONTADOR.md)
+- [Manual do Conector Local (FiscoTotal Agent ERP & XML)](docs/MANUAL_CONECTOR_LOCAL.md)
 - [Manual do Administrador](docs/MANUAL_ADMINISTRADOR.md)
 
 ---
