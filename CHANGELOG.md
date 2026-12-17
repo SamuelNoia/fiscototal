@@ -7,11 +7,18 @@ Por padrão, `image: ghcr.io/samuelnoia/fiscototal:latest` sempre usa a versão 
 ```yaml
 services:
   app:
-    image: ghcr.io/samuelnoia/fiscototal:1.5.0
+    image: ghcr.io/samuelnoia/fiscototal:1.6.0
 ```
 E execute `docker compose pull && docker compose up -d`.
 
 ---
+
+## [1.6.0] - 2026-12-17
+### Adicionado
+- **Filtros e Totalizadores no Painel Geral**:
+  - Filtros por **Data/Hora** (`Emissão` ou `Captura`), **Status**, e **Operação / Tipo de Documento** (`Todas`, `Compras — Ambas (Fiscal e Cupom)`, `Compras Fiscal`, `Compras Cupom`, `Vendas — Ambas (Fiscal e Cupom)`, `Vendas Fiscal`, `Vendas Cupom`).
+  - **Separação Compras x Vendas** em cards dedicados com contagem e valores para Fiscal e Cupom.
+  - **Total do Filtro** no rodapé da tabela e barra de resumo final (`filteredSummary` via PostgreSQL) exibindo quantidade total de notas, Valor Total, Produtos, ICMS, ICMS-ST, IBS e CBS.
 
 ## [1.5.0] - 2026-12-17
 ### Adicionado

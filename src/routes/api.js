@@ -191,6 +191,63 @@ function requireRole(user, roles) {
   }
 }
 
+/**
+ * Builds parameterized SQL WHERE clauses for invoice queries shared by /api/dashboard and /api/invoices.
+ */
+function buildInvoiceListWhere(companyIds, searchParams, { includeStatus = true } = {}) {
+  const status = searchParams.get('status');
+  const operationType = searchParams.get('operation_type');
+  const docCategory = searchParams.get('doc_category');
+  const search = (searchParams.get('q') || '').trim();
+  const fromParam = searchParams.get('from');
+  const toParam = searchParams.get('to');
+  const dateField = searchParams.get('date_field') === 'received_at' ? 'received_at' : 'issued_at';
+
+  const params = [companyIds];
+  const filters = ['i.company_id = ANY($1::int[])'];
+
+  if (operationType && (operationType === 'entrada' || operationType === 'saida')) {
+    params.push(operationType);
+    filters.push(`i.operation_type = $${params.length}`);
+  }
+  if (docCategory && (docCategory === 'fiscal' || docCategory === 'cupom')) {
+    params.push(docCategory);
+    filters.push(`COALESCE(i.doc_category, 'fiscal') = $${params.length}`);
+  }
+
+  if (includeStatus && status && status !== 'all') {
+    if (status === 'fiscal_pending') {
+      filters.push(`i.status IN ('divergencia', 'em_analise')`);
+    } else {
+      params.push(status);
+      filters.push(`i.status = $${params.length}`);
+    }
+  }
+  if (search) {
+    params.push(`%${search}%`);
+    const idx = params.length;
+    filters.push(
+      `(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx} OR COALESCE(i.current_data->>'dest_name', '') ILIKE $${idx} OR COALESCE(i.current_data->>'dest_cnpj', '') ILIKE $${idx} OR c.razao_social ILIKE $${idx} OR c.cnpj ILIKE $${idx})`
+    );
+  }
+  if (fromParam) {
+    const fromDate = new Date(fromParam);
+    if (!Number.isNaN(fromDate.getTime())) {
+      params.push(fromDate);
+      filters.push(`i.${dateField} >= $${params.length}`);
+    }
+  }
+  if (toParam) {
+    const toDate = new Date(toParam);
+    if (!Number.isNaN(toDate.getTime())) {
+      params.push(toDate);
+      filters.push(`i.${dateField} <= $${params.length}`);
+    }
+  }
+
+  return { whereSql: filters.join(' AND '), params };
+}
+
 async function handleApi(req, res) {
   const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = urlObj.pathname;
@@ -347,6 +404,27 @@ async function handleApi(req, res) {
     // Dashboard overview
     if (pathname === '/api/dashboard' && method === 'GET') {
       const companyIds = await resolveScopedCompanyIds(user, urlObj.searchParams.get('company_id'));
+      const emptySummary = {
+        total_invoices: 0,
+        total_value: 0,
+        total_products: 0,
+        total_icms: 0,
+        total_icms_st: 0,
+        total_ibs: 0,
+        total_cbs: 0,
+        compras_total_count: 0,
+        compras_total_value: 0,
+        compras_fiscal_count: 0,
+        compras_fiscal_value: 0,
+        compras_cupom_count: 0,
+        compras_cupom_value: 0,
+        vendas_total_count: 0,
+        vendas_total_value: 0,
+        vendas_fiscal_count: 0,
+        vendas_fiscal_value: 0,
+        vendas_cupom_count: 0,
+        vendas_cupom_value: 0,
+      };
       if (companyIds.length === 0) {
         return sendJson(res, 200, {
           kpis: {
@@ -357,22 +435,53 @@ async function handleApi(req, res) {
             entrada_realizada: 0,
             total_value: 0,
           },
+          filteredSummary: emptySummary,
           recentInvoices: [],
           syncLogs: [],
         });
       }
 
+      const kpiFilter = buildInvoiceListWhere(companyIds, urlObj.searchParams, { includeStatus: false });
       const kpiRes = await query(
         `SELECT
            COUNT(*)::int AS total_invoices,
-           COUNT(*) FILTER (WHERE status = 'divergencia')::int AS divergencia,
-           COUNT(*) FILTER (WHERE status = 'em_analise')::int AS em_analise,
-           COUNT(*) FILTER (WHERE status = 'pronta_entrada')::int AS pronta_entrada,
-           COUNT(*) FILTER (WHERE status = 'entrada_realizada')::int AS entrada_realizada,
-           COALESCE(SUM(total_value), 0)::numeric(14,2) AS total_value
-         FROM invoices
-         WHERE company_id = ANY($1::int[])`,
-        [companyIds]
+           COUNT(*) FILTER (WHERE i.status = 'divergencia')::int AS divergencia,
+           COUNT(*) FILTER (WHERE i.status = 'em_analise')::int AS em_analise,
+           COUNT(*) FILTER (WHERE i.status = 'pronta_entrada')::int AS pronta_entrada,
+           COUNT(*) FILTER (WHERE i.status = 'entrada_realizada')::int AS entrada_realizada,
+           COALESCE(SUM(i.total_value), 0)::numeric(14,2) AS total_value
+         FROM invoices i
+         JOIN companies c ON c.id = i.company_id
+         WHERE ${kpiFilter.whereSql}`,
+        kpiFilter.params
+      );
+
+      const fullFilter = buildInvoiceListWhere(companyIds, urlObj.searchParams, { includeStatus: true });
+      const summaryRes = await query(
+        `SELECT
+           COUNT(*)::int AS total_invoices,
+           COALESCE(SUM(i.total_value), 0)::numeric(14,2) AS total_value,
+           COALESCE(SUM(i.total_products), 0)::numeric(14,2) AS total_products,
+           COALESCE(SUM(i.total_icms), 0)::numeric(14,2) AS total_icms,
+           COALESCE(SUM(i.total_icms_st), 0)::numeric(14,2) AS total_icms_st,
+           COALESCE(SUM(i.total_ibs), 0)::numeric(14,2) AS total_ibs,
+           COALESCE(SUM(i.total_cbs), 0)::numeric(14,2) AS total_cbs,
+           COUNT(*) FILTER (WHERE COALESCE(i.operation_type, 'entrada') = 'entrada')::int AS compras_total_count,
+           COALESCE(SUM(i.total_value) FILTER (WHERE COALESCE(i.operation_type, 'entrada') = 'entrada'), 0)::numeric(14,2) AS compras_total_value,
+           COUNT(*) FILTER (WHERE COALESCE(i.operation_type, 'entrada') = 'entrada' AND COALESCE(i.doc_category, 'fiscal') = 'fiscal')::int AS compras_fiscal_count,
+           COALESCE(SUM(i.total_value) FILTER (WHERE COALESCE(i.operation_type, 'entrada') = 'entrada' AND COALESCE(i.doc_category, 'fiscal') = 'fiscal'), 0)::numeric(14,2) AS compras_fiscal_value,
+           COUNT(*) FILTER (WHERE COALESCE(i.operation_type, 'entrada') = 'entrada' AND COALESCE(i.doc_category, 'fiscal') = 'cupom')::int AS compras_cupom_count,
+           COALESCE(SUM(i.total_value) FILTER (WHERE COALESCE(i.operation_type, 'entrada') = 'entrada' AND COALESCE(i.doc_category, 'fiscal') = 'cupom'), 0)::numeric(14,2) AS compras_cupom_value,
+           COUNT(*) FILTER (WHERE i.operation_type = 'saida')::int AS vendas_total_count,
+           COALESCE(SUM(i.total_value) FILTER (WHERE i.operation_type = 'saida'), 0)::numeric(14,2) AS vendas_total_value,
+           COUNT(*) FILTER (WHERE i.operation_type = 'saida' AND COALESCE(i.doc_category, 'fiscal') = 'fiscal')::int AS vendas_fiscal_count,
+           COALESCE(SUM(i.total_value) FILTER (WHERE i.operation_type = 'saida' AND COALESCE(i.doc_category, 'fiscal') = 'fiscal'), 0)::numeric(14,2) AS vendas_fiscal_value,
+           COUNT(*) FILTER (WHERE i.operation_type = 'saida' AND COALESCE(i.doc_category, 'fiscal') = 'cupom')::int AS vendas_cupom_count,
+           COALESCE(SUM(i.total_value) FILTER (WHERE i.operation_type = 'saida' AND COALESCE(i.doc_category, 'fiscal') = 'cupom'), 0)::numeric(14,2) AS vendas_cupom_value
+         FROM invoices i
+         JOIN companies c ON c.id = i.company_id
+         WHERE ${fullFilter.whereSql}`,
+        fullFilter.params
       );
 
       const recentRes = await query(
@@ -405,6 +514,7 @@ async function handleApi(req, res) {
 
       return sendJson(res, 200, {
         kpis: kpiRes.rows[0],
+        filteredSummary: summaryRes.rows[0] || emptySummary,
         recentInvoices: recentRes.rows,
         syncLogs: syncRes.rows,
       });
@@ -1278,54 +1388,9 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
       const companyIds = await resolveScopedCompanyIds(user, urlObj.searchParams.get('company_id'));
       if (companyIds.length === 0) return sendJson(res, 200, { invoices: [] });
 
-      const status = urlObj.searchParams.get('status');
-      const operationType = urlObj.searchParams.get('operation_type');
-      const docCategory = urlObj.searchParams.get('doc_category');
-      const search = (urlObj.searchParams.get('q') || '').trim();
-      const fromParam = urlObj.searchParams.get('from');
-      const toParam = urlObj.searchParams.get('to');
-      const dateField = urlObj.searchParams.get('date_field') === 'received_at' ? 'received_at' : 'issued_at';
-      const params = [companyIds];
-      const filters = ['i.company_id = ANY($1::int[])'];
-
-      if (operationType && (operationType === 'entrada' || operationType === 'saida')) {
-        params.push(operationType);
-        filters.push(`i.operation_type = $${params.length}`);
-      }
-      if (docCategory && (docCategory === 'fiscal' || docCategory === 'cupom')) {
-        params.push(docCategory);
-        filters.push(`COALESCE(i.doc_category, 'fiscal') = $${params.length}`);
-      }
-
-      if (status && status !== 'all') {
-        if (status === 'fiscal_pending') {
-          filters.push(`i.status IN ('divergencia', 'em_analise')`);
-        } else {
-          params.push(status);
-          filters.push(`i.status = $${params.length}`);
-        }
-      }
-      if (search) {
-        params.push(`%${search}%`);
-        const idx = params.length;
-        filters.push(
-          `(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx} OR COALESCE(i.current_data->>'dest_name', '') ILIKE $${idx} OR COALESCE(i.current_data->>'dest_cnpj', '') ILIKE $${idx} OR c.razao_social ILIKE $${idx} OR c.cnpj ILIKE $${idx})`
-        );
-      }
-      if (fromParam) {
-        const fromDate = new Date(fromParam);
-        if (!Number.isNaN(fromDate.getTime())) {
-          params.push(fromDate);
-          filters.push(`i.${dateField} >= $${params.length}`);
-        }
-      }
-      if (toParam) {
-        const toDate = new Date(toParam);
-        if (!Number.isNaN(toDate.getTime())) {
-          params.push(toDate);
-          filters.push(`i.${dateField} <= $${params.length}`);
-        }
-      }
+      const { whereSql, params } = buildInvoiceListWhere(companyIds, urlObj.searchParams, { includeStatus: true });
+      const rawLimit = Number(urlObj.searchParams.get('limit'));
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 500) : 200;
 
       const listRes = await query(
         `SELECT i.id, i.company_id, c.razao_social AS company_name, c.cnpj AS company_cnpj,
@@ -1341,9 +1406,9 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
                 i.resolved_at, i.entered_at, i.erp_protocol
          FROM invoices i
          JOIN companies c ON c.id = i.company_id
-         WHERE ${filters.join(' AND ')}
+         WHERE ${whereSql}
          ORDER BY i.received_at DESC
-         LIMIT 200`,
+         LIMIT ${limit}`,
         params
       );
 

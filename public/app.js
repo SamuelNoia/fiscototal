@@ -17,11 +17,26 @@ function getDefaultKanbanFilters() {
   };
 }
 
+function getDefaultDashboardFilters() {
+  const now = new Date();
+  const prevMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0);
+  const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 0);
+  return {
+    q: '',
+    status: 'all',
+    opDoc: 'all',
+    from: formatLocalDatetimeInput(prevMonthStart),
+    to: formatLocalDatetimeInput(todayEnd),
+    dateField: 'issued_at',
+  };
+}
+
 const state = {
   user: null,
   companies: [],
   selectedCompanyId: 'all',
   activeTab: 'dashboard',
+  dashboardFilters: getDefaultDashboardFilters(),
   kanbanFilters: getDefaultKanbanFilters(),
   reportSubTab: 'doc_category',
   reportFrom: '',
@@ -269,80 +284,162 @@ async function navigate(tab) {
 async function renderDashboard() {
   const isAccountant = state.user.role === 'accountant' || state.user.role === 'admin';
   setHeader(
-    isAccountant ? 'Painel Geral de Notas Recebidas' : 'Painel de Operação Interna (NF-e)',
+    isAccountant ? 'Painel Geral de Notas (Compras & Vendas)' : 'Painel de Operação Interna (NF-e)',
     isAccountant
-      ? 'Visão consolidada das NF-es capturadas e status do fluxo contábil'
+      ? 'Visão consolidada separada por Compras e Vendas (Fiscal e Cupom), filtros por data/status e totalizadores'
       : 'Acompanhe notas liberadas pelo fiscal, baixe XML/PDF e registre a entrada no sistema'
   );
 
   const cid = state.selectedCompanyId;
+  const df = state.dashboardFilters;
+  const [opPart, docPart] = (df.opDoc || 'all').split(':');
+  const qs = new URLSearchParams({ company_id: cid });
+  if (df.q.trim()) qs.set('q', df.q.trim());
+  if (df.status && df.status !== 'all') qs.set('status', df.status);
+  if (opPart && opPart !== 'all') qs.set('operation_type', opPart);
+  if (docPart && docPart !== 'all') qs.set('doc_category', docPart);
+  if (df.from) qs.set('from', new Date(df.from).toISOString());
+  if (df.to) {
+    const toDt = new Date(df.to);
+    toDt.setSeconds(59, 999);
+    qs.set('to', toDt.toISOString());
+  }
+  qs.set('date_field', df.dateField || 'issued_at');
+
   const [dash, invList] = await Promise.all([
-    api(`/api/dashboard?company_id=${encodeURIComponent(cid)}`),
-    api(`/api/invoices?company_id=${encodeURIComponent(cid)}`),
+    api(`/api/dashboard?${qs.toString()}`),
+    api(`/api/invoices?${qs.toString()}&limit=500`),
   ]);
 
   const k = dash.kpis;
+  const fs = dash.filteredSummary || {};
   const fiscalPendingCount = Number(k.divergencia || 0) + Number(k.em_analise || 0);
+  const allInvoices = invList.invoices || [];
 
   const main = document.getElementById('main-content');
   main.innerHTML = `
+    <form id="dash-filter-form" class="kanban-filters" style="margin-bottom:16px">
+      <div class="field field-search">
+        <label for="inv-search">Pesquisar</label>
+        <input id="inv-search" type="search" value="${esc(df.q)}" placeholder="Nº NF, chave, fornecedor, cliente ou CNPJ..." />
+      </div>
+      <div class="field">
+        <label for="dash-op-doc-filter">Operação / Tipo</label>
+        <select id="dash-op-doc-filter">
+          <option value="all" ${df.opDoc === 'all' ? 'selected' : ''}>Todas (Compras e Vendas)</option>
+          <option value="entrada:all" ${df.opDoc === 'entrada:all' ? 'selected' : ''}>Compras — Ambas (Fiscal e Cupom)</option>
+          <option value="entrada:fiscal" ${df.opDoc === 'entrada:fiscal' ? 'selected' : ''}>Compras Fiscal</option>
+          <option value="entrada:cupom" ${df.opDoc === 'entrada:cupom' ? 'selected' : ''}>Compras Cupom</option>
+          <option value="saida:all" ${df.opDoc === 'saida:all' ? 'selected' : ''}>Vendas — Ambas (Fiscal e Cupom)</option>
+          <option value="saida:fiscal" ${df.opDoc === 'saida:fiscal' ? 'selected' : ''}>Vendas Fiscal</option>
+          <option value="saida:cupom" ${df.opDoc === 'saida:cupom' ? 'selected' : ''}>Vendas Cupom</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="inv-status-filter">Status</label>
+        <select id="inv-status-filter">
+          <option value="all" ${df.status === 'all' ? 'selected' : ''}>Todos os status</option>
+          <option value="fiscal_pending" ${df.status === 'fiscal_pending' ? 'selected' : ''}>Em Análise / Divergência</option>
+          <option value="divergencia" ${df.status === 'divergencia' ? 'selected' : ''}>Divergência (Regra Violada)</option>
+          <option value="em_analise" ${df.status === 'em_analise' ? 'selected' : ''}>Em Análise Contábil</option>
+          <option value="pronta_entrada" ${df.status === 'pronta_entrada' ? 'selected' : ''}>Pronta para Entrada / Validada</option>
+          <option value="entrada_realizada" ${df.status === 'entrada_realizada' ? 'selected' : ''}>Entrada Realizada / Conferida</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="dash-date-field">Filtrar por</label>
+        <select id="dash-date-field">
+          <option value="issued_at" ${df.dateField === 'issued_at' ? 'selected' : ''}>Data/Hora Emissão</option>
+          <option value="received_at" ${df.dateField === 'received_at' ? 'selected' : ''}>Data/Hora Captura</option>
+        </select>
+      </div>
+      <div class="field field-dt">
+        <label for="dash-date-from">De (Data e Hora)</label>
+        <input id="dash-date-from" type="datetime-local" value="${esc(df.from)}" />
+      </div>
+      <div class="field field-dt">
+        <label for="dash-date-to">Até (Data e Hora)</label>
+        <input id="dash-date-to" type="datetime-local" value="${esc(df.to)}" />
+      </div>
+      <div class="kanban-filters-actions">
+        <button type="submit" class="btn btn-primary">Aplicar Filtros</button>
+        <button type="button" id="dash-filter-clear" class="btn btn-outline">Limpar</button>
+      </div>
+    </form>
+
     <div class="kpi-grid">
-      <div class="kpi-card kpi-clickable active" data-kpi-filter="all" title="Mostrar todas as NF-es">
-        <div class="kpi-label">NF-es Reconhecidas</div>
+      <div class="kpi-card kpi-clickable" data-kpi-filter="all" title="Mostrar todas as notas do período">
+        <div class="kpi-label">Notas no Período</div>
         <div class="kpi-value">${k.total_invoices}</div>
-        <div class="kpi-sub">Total monitorado: ${fmtMoney(k.total_value)}</div>
+        <div class="kpi-sub">Total período: ${fmtMoney(k.total_value)}</div>
       </div>
       <div class="kpi-card kpi-clickable" data-kpi-filter="fiscal_pending" title="Filtrar notas em Divergência / Em Análise no Fiscal">
         <div class="kpi-label">${isAccountant ? 'Divergências / Análise' : 'Em Análise no Fiscal'}</div>
         <div class="kpi-value" style="color: var(--warning)">${fiscalPendingCount}</div>
-        <div class="kpi-sub">Aguardando conferência contábil</div>
+        <div class="kpi-sub">Diverg.: ${k.divergencia || 0} | Análise: ${k.em_analise || 0}</div>
       </div>
-      <div class="kpi-card kpi-clickable" data-kpi-filter="pronta_entrada" title="Filtrar notas Prontas para Entrada">
-        <div class="kpi-label">Prontas para Entrada</div>
+      <div class="kpi-card kpi-clickable" data-kpi-filter="pronta_entrada" title="Filtrar notas Prontas para Entrada / Validadas">
+        <div class="kpi-label">Prontas / Validadas</div>
         <div class="kpi-value" style="color: var(--success)">${k.pronta_entrada}</div>
         <div class="kpi-sub">XML e PDF liberados para download</div>
       </div>
-      <div class="kpi-card kpi-clickable" data-kpi-filter="entrada_realizada" title="Filtrar notas com Entrada Realizada">
-        <div class="kpi-label">Entradas Realizadas</div>
+      <div class="kpi-card kpi-clickable" data-kpi-filter="entrada_realizada" title="Filtrar notas com Entrada Realizada / Conferida">
+        <div class="kpi-label">Entradas / Conferidas</div>
         <div class="kpi-value" style="color: var(--info)">${k.entrada_realizada}</div>
-        <div class="kpi-sub">Lançadas no sistema interno</div>
+        <div class="kpi-sub">Lançadas / escrituradas</div>
+      </div>
+    </div>
+
+    <div class="grid-2" style="margin-bottom:16px">
+      <div class="kpi-card" style="border-left:4px solid #2563eb">
+        <div class="kpi-label">Compras (Entradas no Filtro)</div>
+        <div class="kpi-value" style="color:#1d4ed8">${fs.compras_total_count || 0} nota(s) — ${fmtMoney(fs.compras_total_value || 0)}</div>
+        <div class="kpi-sub">
+          Compra Fiscal: <strong>${fs.compras_fiscal_count || 0}</strong> (${fmtMoney(fs.compras_fiscal_value || 0)}) •
+          Compra Cupom: <strong>${fs.compras_cupom_count || 0}</strong> (${fmtMoney(fs.compras_cupom_value || 0)})
+        </div>
+      </div>
+      <div class="kpi-card" style="border-left:4px solid #16a34a">
+        <div class="kpi-label">Vendas (Saídas no Filtro)</div>
+        <div class="kpi-value" style="color:#15803d">${fs.vendas_total_count || 0} nota(s) — ${fmtMoney(fs.vendas_total_value || 0)}</div>
+        <div class="kpi-sub">
+          Venda Fiscal: <strong>${fs.vendas_fiscal_count || 0}</strong> (${fmtMoney(fs.vendas_fiscal_value || 0)}) •
+          Venda Cupom: <strong>${fs.vendas_cupom_count || 0}</strong> (${fmtMoney(fs.vendas_cupom_value || 0)})
+        </div>
       </div>
     </div>
 
     <div class="card">
       <div class="card-header">
-        <h3>Notas Fiscais Emitidas para os CNPJs</h3>
-        <div class="row-gap">
-          <input id="inv-search" type="search" placeholder="Buscar nº NF, chave, fornecedor..." style="min-width:240px" />
-          <select id="inv-status-filter">
-            <option value="all">Todos os status</option>
-            <option value="fiscal_pending">Em Análise no Fiscal / Divergência</option>
-            <option value="pronta_entrada">Pronta para Entrada</option>
-            <option value="entrada_realizada">Entrada Realizada</option>
-          </select>
-        </div>
+        <h3>Notas Fiscais Filtradas (Compras & Vendas)</h3>
+        <span class="badge badge-neutral">${fs.total_invoices || 0} nota(s) no filtro</span>
       </div>
       <div id="invoices-table-wrap" class="table-wrap"></div>
+      <div id="dashboard-filter-totals" style="margin-top:14px;padding:12px 14px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between">
+        <div>
+          <strong>Total do Filtro:</strong>
+          <span class="badge badge-neutral" style="margin-left:6px">${fs.total_invoices || 0} nota(s)</span>
+          <span style="margin-left:10px;font-size:15px"><strong>${fmtMoney(fs.total_value || 0)}</strong></span>
+        </div>
+        <div class="muted-sm" style="display:flex;flex-wrap:wrap;gap:12px">
+          <span>Produtos: <strong>${fmtMoney(fs.total_products || 0)}</strong></span>
+          <span>ICMS: <strong>${fmtMoney(fs.total_icms || 0)}</strong></span>
+          <span>ICMS-ST: <strong>${fmtMoney(fs.total_icms_st || 0)}</strong></span>
+          <span>IBS: <strong>${fmtMoney(fs.total_ibs || 0)}</strong></span>
+          <span>CBS: <strong>${fmtMoney(fs.total_cbs || 0)}</strong></span>
+        </div>
+      </div>
+      ${
+        Number(fs.total_invoices || 0) > allInvoices.length
+          ? `<div class="muted-sm" style="margin-top:8px">Exibindo as ${allInvoices.length} notas mais recentes de ${fs.total_invoices} encontradas. Os totais acima consideram todas as ${fs.total_invoices} notas do filtro.</div>`
+          : ''
+      }
     </div>
   `;
 
-  let allInvoices = invList.invoices;
-
   const paintTable = () => {
-    const q = document.getElementById('inv-search').value.trim().toLowerCase();
-    const st = document.getElementById('inv-status-filter').value;
-    const filtered = allInvoices.filter((inv) => {
-      if (st === 'fiscal_pending' && !['divergencia', 'em_analise'].includes(inv.status)) return false;
-      if (st !== 'all' && st !== 'fiscal_pending' && inv.status !== st) return false;
-      if (q) {
-        const hay = `${inv.nfe_number} ${inv.access_key} ${inv.supplier_name} ${inv.supplier_cnpj} ${inv.dest_name || ''} ${inv.dest_cnpj || ''} ${inv.company_name}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
     const wrap = document.getElementById('invoices-table-wrap');
-    if (filtered.length === 0) {
+    if (allInvoices.length === 0) {
       wrap.innerHTML = '<p class="muted-sm">Nenhuma nota fiscal encontrada para os filtros selecionados.</p>';
       return;
     }
@@ -351,7 +448,7 @@ async function renderDashboard() {
       <table>
         <thead>
           <tr>
-            <th>NF-e / Série</th>
+            <th>NF-e / Operação</th>
             <th>Emissão</th>
             <th>Emitente / Fornecedor</th>
             <th>Destinatário / Cliente</th>
@@ -361,11 +458,15 @@ async function renderDashboard() {
           </tr>
         </thead>
         <tbody>
-          ${filtered
+          ${allInvoices
             .map((inv) => {
               const canDownload = isAccountant || ['pronta_entrada', 'entrada_realizada'].includes(inv.status);
               const canEnter = inv.status === 'pronta_entrada';
               const isSaida = inv.operation_type === 'saida';
+              const isCupom = inv.doc_category === 'cupom';
+              const opBadgeLabel = isSaida
+                ? isCupom ? 'VENDA CUPOM' : 'VENDA FISCAL'
+                : isCupom ? 'COMPRA CUPOM' : 'COMPRA FISCAL';
               const destLabel = isSaida
                 ? inv.dest_name || 'Consumidor Não Identificado'
                 : inv.company_name;
@@ -378,7 +479,7 @@ async function renderDashboard() {
                 <tr>
                   <td>
                     <strong>#${esc(inv.nfe_number)}</strong> <span class="muted-sm">S.${esc(inv.series)}</span>
-                    <div><span class="badge ${isSaida ? 'badge-em_analise' : 'badge-neutral'}" style="font-size:10px">${isSaida ? 'VENDA' : 'COMPRA'}</span></div>
+                    <div><span class="badge ${isSaida ? 'badge-em_analise' : 'badge-neutral'}" style="font-size:10px">${opBadgeLabel}</span></div>
                     <div class="mono muted-sm" title="${esc(inv.access_key)}">${esc(inv.access_key.slice(0, 12))}...${esc(inv.access_key.slice(-6))}</div>
                   </td>
                   <td>${fmtDate(inv.issued_at)}</td>
@@ -427,6 +528,13 @@ async function renderDashboard() {
             })
             .join('')}
         </tbody>
+        <tfoot>
+          <tr style="background:#f1f5f9;font-weight:700">
+            <td colspan="4">TOTAL DO FILTRO (${fs.total_invoices || 0} nota(s) — Compras: ${fs.compras_total_count || 0} | Vendas: ${fs.vendas_total_count || 0})</td>
+            <td>${fmtMoney(fs.total_value || 0)}</td>
+            <td colspan="2" class="muted-sm">ICMS-ST: ${fmtMoney(fs.total_icms_st || 0)} | IBS+CBS: ${fmtMoney(Number(fs.total_ibs || 0) + Number(fs.total_cbs || 0))}</td>
+          </tr>
+        </tfoot>
       </table>
     `;
 
@@ -451,19 +559,38 @@ async function renderDashboard() {
     });
   };
 
+  const applyDashboardFilters = async () => {
+    state.dashboardFilters = {
+      q: document.getElementById('inv-search').value,
+      opDoc: document.getElementById('dash-op-doc-filter').value,
+      status: document.getElementById('inv-status-filter').value,
+      dateField: document.getElementById('dash-date-field').value,
+      from: document.getElementById('dash-date-from').value,
+      to: document.getElementById('dash-date-to').value,
+    };
+    await renderDashboard();
+  };
+
+  document.getElementById('dash-filter-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    await applyDashboardFilters();
+  });
+
+  document.getElementById('dash-filter-clear').addEventListener('click', async () => {
+    state.dashboardFilters = getDefaultDashboardFilters();
+    await renderDashboard();
+  });
+
+  document.getElementById('dash-op-doc-filter').addEventListener('change', applyDashboardFilters);
+  document.getElementById('inv-status-filter').addEventListener('change', applyDashboardFilters);
+
   main.querySelectorAll('[data-kpi-filter]').forEach((card) => {
-    card.addEventListener('click', () => {
+    card.addEventListener('click', async () => {
       document.getElementById('inv-status-filter').value = card.dataset.kpiFilter;
-      syncKpiActive();
-      paintTable();
+      await applyDashboardFilters();
     });
   });
 
-  document.getElementById('inv-search').addEventListener('input', paintTable);
-  document.getElementById('inv-status-filter').addEventListener('change', () => {
-    syncKpiActive();
-    paintTable();
-  });
   syncKpiActive();
   paintTable();
 }
