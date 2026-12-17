@@ -389,8 +389,83 @@ async function runDeterministicQuery(question, companyIds) {
     }
   }
 
-  // 6. Products / Sales by product using PostgreSQL Full-Text Search ('portuguese') + fallback
-  if (/\b(produto|produtos|vendid|venda|vendas|item|itens|estoque|telha|parafuso|vergalh)\b/i.test(lower)) {
+  // 5b. Detailed item-level Purchase / Sale / Invoice search (isolates ONLY matching items even inside multi-item NF-es)
+  const wantsPurchase = /\b(compra|compras|comprei|comprado|comprados|comprada|compradas|entrada|entradas|fornecedor|fornecedores|adquirid)\b/i.test(lower);
+  const wantsSale = /\b(venda|vendas|vendi|vendido|vendidos|vendida|vendidas|saida|saidas|faturad|cliente|clientes)\b/i.test(lower);
+  const wantsInvoiceDetail =
+    wantsPurchase ||
+    wantsSale ||
+    /\b(nota|notas|nf|nfe|nf-e|cupom|cupons|chave|cfop)\b/i.test(lower);
+
+  if (wantsInvoiceDetail) {
+    const quoted = q.match(/["']([^"']+)["']/);
+    const kws = quoted
+      ? quoted[1]
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .split(/\s+/)
+          .filter(Boolean)
+      : extractSearchKeywords(q);
+
+    if (kws.length > 0) {
+      const params = [companyIds];
+      const likeClauses = kws.map((kw) => {
+        params.push(`%${kw}%`);
+        return `TRANSLATE(LOWER(COALESCE(it.description, '') || ' ' || COALESCE(it.product_code, '') || ' ' || COALESCE(it.ncm, '') || ' ' || COALESCE(it.ean_gtin, '')), 'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc') LIKE $${params.length}`;
+      });
+
+      let opFilter = '';
+      let opTitle = 'Compras e Vendas';
+      if (wantsPurchase && !wantsSale) {
+        opFilter = "AND i.operation_type = 'entrada'";
+        opTitle = 'Compras (Entradas)';
+      } else if (wantsSale && !wantsPurchase) {
+        opFilter = "AND i.operation_type = 'saida'";
+        opTitle = 'Vendas (Saídas)';
+      }
+
+      const sql = `
+        SELECT
+          i.nfe_number AS numero_nf,
+          TO_CHAR(i.issued_at AT TIME ZONE 'America/Sao_Paulo', 'DD/MM/YYYY') AS data_emissao,
+          CASE WHEN i.operation_type = 'entrada' THEN 'Compra' ELSE 'Venda' END AS operacao,
+          CASE
+            WHEN i.operation_type = 'entrada' THEN i.supplier_name
+            ELSE COALESCE(NULLIF(i.current_data->>'dest_name', ''), i.supplier_name)
+          END AS parceiro,
+          COALESCE(it.product_code, '') AS codigo,
+          it.description AS produto,
+          COALESCE(it.ncm, '') AS ncm,
+          COALESCE(it.cfop, '') AS cfop,
+          COALESCE(it.unit, 'UN') AS un,
+          ROUND(it.quantity, 2) AS qtd_item,
+          ROUND(it.unit_value, 2) AS vl_unitario,
+          ROUND(it.total_value, 2) AS vl_total_item,
+          ROUND(it.icms_value, 2) AS vl_icms_item,
+          ROUND(it.icms_st_value, 2) AS vl_st_item
+        FROM invoice_items it
+        JOIN invoices i ON i.id = it.invoice_id
+        WHERE i.company_id = ANY($1::int[])
+          ${opFilter}
+          AND ${likeClauses.join(' AND ')}
+        ORDER BY i.issued_at DESC, i.nfe_number DESC, it.item_number ASC
+        LIMIT 500`;
+      const r = await query(sql, params);
+      if (r.rows.length > 0) {
+        return {
+          matched: true,
+          alreadyFiltered: true,
+          title: `Relação por Item em ${opTitle} — "${kws.join(' ')}" (isolado de outros materiais da NF)`,
+          sql: sql.trim(),
+          rows: formatInvoiceItemRowsPtBr(r.rows),
+        };
+      }
+    }
+  }
+
+  // 6. Products / Catalog search using PostgreSQL Full-Text Search ('portuguese') when NOT asking specifically for invoice documents
+  if (!wantsInvoiceDetail && /\b(produto|produtos|item|itens|estoque|telha|parafuso|vergalh|bobina)\b/i.test(lower)) {
     const quoted = q.match(/["']([^"']+)["']/);
     const kws = extractSearchKeywords(q);
     const ftsQuery = quoted ? quoted[1].trim() : kws.join(' ');
@@ -454,8 +529,10 @@ Tabelas disponíveis:
 
 Regras obrigatórias:
 1. Sempre filtre por company_id = ANY($1::int[]) (ex: WHERE i.company_id = ANY($1::int[])).
-2. Use LIMIT 100 no máximo.
-3. Retorne SOMENTE o SQL dentro de \`\`\`sql ... \`\`\`.
+2. Quando o contador perguntar quantidade ou valor de compra/venda de um produto específico, filtre e some SEMPRE na tabela de itens (invoice_items it: it.quantity e it.total_value), NUNCA use i.total_value da capa da nota (pois a mesma NF pode conter outros materiais).
+3. Para compras use i.operation_type = 'entrada'; para vendas use i.operation_type = 'saida'. Use aliases de colunas em Português do Brasil.
+4. Use LIMIT 200 no máximo.
+5. Retorne SOMENTE o SQL dentro de \`\`\`sql ... \`\`\`.
 
 Pergunta: ${question}`;
 
@@ -467,13 +544,106 @@ function parseBrNumber(val) {
   if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
   let s = String(val ?? '').trim();
   if (!s) return 0;
-  s = s.replace(/R\$\s*/gi, '').replace(/\s+/g, '');
+  s = s.replace(/R\$\s*/gi, '').replace(/%/g, '').replace(/\s+/g, '');
   // If Brazilian format like 1.234,56 or -200,00 -> remove thousand dots, replace comma with dot
   if (s.includes(',')) {
     s = s.replace(/\./g, '').replace(',', '.');
   }
   const n = Number(s);
   return Number.isFinite(n) ? n : 0;
+}
+
+function formatPtBrNumber(val, decimals = 2) {
+  const num = Number(val || 0);
+  const safe = Number.isFinite(num) ? num : 0;
+  const neg = safe < 0 ? '-' : '';
+  const fixed = Math.abs(safe).toFixed(decimals);
+  const [intPart, decPart] = fixed.split('.');
+  const intWithDots = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return decimals > 0 ? `${neg}${intWithDots},${decPart}` : `${neg}${intWithDots}`;
+}
+
+function formatBrl(val) {
+  return `R$ ${formatPtBrNumber(val, 2)}`;
+}
+
+function formatInvoiceItemRowsPtBr(rows) {
+  return (rows || []).map((r) => ({
+    NUMERO_NF: r.numero_nf,
+    DATA_EMISSAO: r.data_emissao,
+    OPERACAO: r.operacao,
+    FORNECEDOR_CLIENTE: r.parceiro,
+    CODIGO: r.codigo || '',
+    PRODUTO: r.produto,
+    NCM: r.ncm || '',
+    CFOP: r.cfop || '',
+    UN: r.un || 'UN',
+    QUANTIDADE: formatPtBrNumber(r.qtd_item, 2),
+    VL_UNITARIO: formatBrl(r.vl_unitario),
+    VL_TOTAL_ITEM: formatBrl(r.vl_total_item),
+    VL_ICMS: formatBrl(r.vl_icms_item),
+    VL_ICMS_ST: formatBrl(r.vl_st_item),
+  }));
+}
+
+function buildAnalyticalSummary(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return '';
+  const keys = Object.keys(rows[0] || {});
+  const nfCol = keys.find((k) => /^(numero_nf|nf|nfe_number|cupom|numero_doc)$/i.test(k));
+  const qtyCol = keys.find((k) => /^(qtd_item|quantidade|quantidade_total|qtd|qtde)$/i.test(k));
+  const unitCol = keys.find((k) => /^(un|unidade|unit)$/i.test(k));
+  const valCol =
+    keys.find((k) => /^(vl_total_item|valor_item)$/i.test(k)) ||
+    keys.find((k) => /^(vl_total|valor_total|total_value)$/i.test(k));
+  const icmsCol = keys.find((k) => /^(vl_icms_item|vl_icms|icms|icms_value)$/i.test(k));
+  const stCol = keys.find((k) => /^(vl_st_item|vl_icms_st|icms_st|icms_st_value)$/i.test(k));
+
+  const lines = [`- Total de registros/itens filtrados: ${rows.length}`];
+
+  if (nfCol) {
+    const nfs = [...new Set(rows.map((r) => String(r[nfCol] ?? '').trim()).filter(Boolean))];
+    if (nfs.length > 0) {
+      lines.push(
+        `- Quantidade de Notas Fiscais distintas: ${nfs.length} (NFs: ${nfs.slice(0, 25).join(', ')}${nfs.length > 25 ? '...' : ''})`
+      );
+    }
+  }
+
+  let totalQty = 0;
+  if (qtyCol) {
+    const byUnit = new Map();
+    for (const r of rows) {
+      const q = parseBrNumber(r[qtyCol]);
+      totalQty += q;
+      const u = unitCol ? String(r[unitCol] || 'UN').trim().toUpperCase() : '';
+      if (u) byUnit.set(u, (byUnit.get(u) || 0) + q);
+    }
+    if (byUnit.size > 0) {
+      const parts = [...byUnit.entries()].map(([u, sum]) => `${formatPtBrNumber(sum, 2)} ${u}`);
+      lines.push(`- Quantidade total (somente dos itens filtrados): ${parts.join(' + ')}`);
+    } else {
+      lines.push(`- Quantidade total (somente dos itens filtrados): ${formatPtBrNumber(totalQty, 2)}`);
+    }
+  }
+
+  if (valCol) {
+    const totalVal = rows.reduce((acc, r) => acc + parseBrNumber(r[valCol]), 0);
+    lines.push(`- Valor total exclusivo dos itens filtrados (sem somar outros materiais da mesma NF): ${formatBrl(totalVal)}`);
+    if (qtyCol && totalQty > 0) {
+      lines.push(`- Preço/custo médio ponderado por unidade: ${formatBrl(totalVal / totalQty)}`);
+    }
+  }
+
+  if (icmsCol) {
+    const sumIcms = rows.reduce((acc, r) => acc + parseBrNumber(r[icmsCol]), 0);
+    if (sumIcms > 0) lines.push(`- Total ICMS dos itens filtrados: ${formatBrl(sumIcms)}`);
+  }
+  if (stCol) {
+    const sumSt = rows.reduce((acc, r) => acc + parseBrNumber(r[stCol]), 0);
+    if (sumSt > 0) lines.push(`- Total ICMS-ST dos itens filtrados: ${formatBrl(sumSt)}`);
+  }
+
+  return lines.join('\n');
 }
 
 function extractSearchKeywords(question) {
@@ -495,6 +665,11 @@ function extractSearchKeywords(question) {
     'retornar', 'precisa', 'preciso', 'vim', 'vir', 'traga', 'trazer', 'exiba', 'exibir',
     'mostrar', 'coluna', 'colunas', 'campo', 'campos', 'ativo', 'ativos', 'inativo',
     'inativos', 'cadastrado', 'cadastrados', 'cadastro', 'relatorio', 'ordem', 'ordenado',
+    'relacao', 'numero', 'numeros', 'nota', 'notas', 'fiscal', 'fiscais', 'nfe', 'cupom',
+    'cupons', 'fornecedor', 'fornecedores', 'cliente', 'clientes', 'comprei', 'vendi',
+    'material', 'materiais', 'outro', 'outros', 'outra', 'outras', 'junto', 'total',
+    'totais', 'resultado', 'resultados', 'obtido', 'obter', 'apenas', 'somente', 'exclusivo',
+    'entrada', 'entradas', 'saida', 'saidas', 'periodo', 'ano', 'anos',
   ]);
   return qNorm
     .replace(/[?!.,;:'"]/g, ' ')
@@ -519,9 +694,12 @@ function applyQuestionFilters(rows, question) {
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '');
+    const useAnyKeyword = /\bou\b/.test(qNorm);
     const kwFiltered = filtered.filter((row) => {
       const rowText = normalizeStr(Object.values(row).join(' '));
-      return keywords.some((kw) => rowText.includes(kw));
+      return useAnyKeyword
+        ? keywords.some((kw) => rowText.includes(kw))
+        : keywords.every((kw) => rowText.includes(kw));
     });
     if (kwFiltered.length > 0 || !/\b(todos|todas|lista completa|resumo)\b/i.test(qNorm)) {
       filtered = kwFiltered;
@@ -570,16 +748,25 @@ async function searchCachedSnapshots(question, companyIds) {
 
   const qNorm = normalizeStr(question);
   const keywords = extractSearchKeywords(question);
+  const useAnyKeyword = /\bou\b/.test(qNorm);
+  const wantsInvoiceOnly = /\b(compra|compras|comprei|comprado|comprados|comprada|compradas|fornecedor|fornecedores|nota\s+fiscal|notas\s+fiscais|numero\s+da\s+nota|nfe|nf-e)\b/i.test(
+    qNorm
+  );
 
   // First try matching rows by keywords across all synced snapshots
   for (const snap of snapRes.rows) {
     const snapRows = Array.isArray(snap.rows) ? snap.rows : [];
     if (snapRows.length === 0) continue;
+    const snapKeys = Object.keys(snapRows[0] || {});
+    const isInvoiceSnap = snapKeys.some((k) => /^(numero_nf|nf|nfe_number|chave|chave_nfe|fornecedor|cfop|numero_doc|cupom)$/i.test(k));
+    if (wantsInvoiceOnly && !isInvoiceSnap) continue;
 
     if (keywords.length > 0) {
       let filtered = snapRows.filter((row) => {
         const rowText = normalizeStr(Object.values(row).join(' '));
-        return keywords.some((kw) => rowText.includes(kw));
+        return useAnyKeyword
+          ? keywords.some((kw) => rowText.includes(kw))
+          : keywords.every((kw) => rowText.includes(kw));
       });
       filtered = applyQuestionFilters(filtered, question);
       if (filtered.length > 0) {
@@ -741,7 +928,7 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
     det = await runDeterministicQuery(question, companyIds);
     if (det.matched) {
       sqlUsed = det.sql;
-      rows = applyQuestionFilters(det.rows, question);
+      rows = det.alreadyFiltered ? det.rows : applyQuestionFilters(det.rows, question);
       title = det.title;
     }
   }
@@ -820,7 +1007,8 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
         const [statsRes, snapStatsRes] = await Promise.all([
           query(
             `SELECT
-               (SELECT COUNT(*)::int FROM invoices WHERE company_id = ANY($1::int[])) AS total_nf,
+               (SELECT COUNT(*)::int FROM invoices WHERE company_id = ANY($1::int[]) AND operation_type = 'entrada') AS total_compras,
+               (SELECT COUNT(*)::int FROM invoices WHERE company_id = ANY($1::int[]) AND operation_type = 'saida') AS total_vendas,
                (SELECT COUNT(*)::int FROM company_erp_products WHERE company_id = ANY($1::int[])) AS total_prod`,
             [companyIds]
           ),
@@ -829,15 +1017,16 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
             [companyIds]
           ),
         ]);
-        const st = statsRes.rows[0] || { total_nf: 0, total_prod: 0 };
+        const st = statsRes.rows[0] || { total_compras: 0, total_vendas: 0, total_prod: 0 };
         const snaps = snapStatsRes.rows || [];
         const snapInfo = snaps.length > 0
           ? `Snapshots sincronizados: ${snaps.map((s) => `${s.dataset_name} (${s.row_count} linhas)`).join(', ')}.`
           : 'Nenhum snapshot SQL sincronizado ainda.';
         return {
           answer:
-            `Não foram encontrados registros para "${question}" no FiscoTotal (NF-es: ${st.total_nf}, Produtos ERP: ${st.total_prod}). ${snapInfo}\n` +
-            `Para que a IA consulte seus produtos/vendas com precisão, cadastre um SQL em **Empresas & SEFAZ → Conectores / Logs → Banco & SQLs** (com sincronização automática, ex.: 15 min) e clique em **Sincronizar Agora**.`,
+            `Não foram encontradas notas/registros que atendam exatamente a "${question}" no FiscoTotal ` +
+            `(NF-es de Compra no banco: ${st.total_compras} | NF-es de Venda: ${st.total_vendas} | Produtos cadastrados: ${st.total_prod}). ${snapInfo}\n` +
+            `Caso esteja buscando Notas de Compra do ERP que ainda não foram importadas via XML/SEFAZ, cadastre o SQL de **Compra Fiscal** em **Empresas & SEFAZ → Conectores / Logs → Banco & SQLs** e clique em **Sincronizar Agora**.`,
           sql: sqlUsed,
           columns: [],
           rows: [],
@@ -860,7 +1049,8 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
     };
   }
 
-  let answer = `${title} (${sourceLabel}): encontrados ${rows.length} registro(s).`;
+  const analyticalSummary = buildAnalyticalSummary(rows);
+  let answer = `${title} (${sourceLabel}): encontrados ${rows.length} registro(s).${analyticalSummary ? `\n\nResumo Consolidado:\n${analyticalSummary}` : ''}`;
 
   if (ollama.online && ollama.modelInstalled) {
     try {
@@ -868,14 +1058,21 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
         .slice(-4)
         .map((m) => `${m.role === 'user' ? 'Contador' : 'Assistente'}: ${String(m.text || '').slice(0, 350)}`)
         .join('\n');
-      const sample = JSON.stringify(rows.slice(0, 50));
-      const analysisPrompt = `Você é um auditor fiscal/contábil brasileiro conversando em Português do Brasil com o contador no sistema FiscoTotal (${sourceLabel}).
+      const sample = JSON.stringify(rows.slice(0, 60));
+      const analysisPrompt = `Você é um auditor fiscal e contábil brasileiro sênior conversando em Português do Brasil com o contador no sistema FiscoTotal (${sourceLabel}).
 ${recentHistory ? `Histórico recente da conversa:\n${recentHistory}\n` : ''}
 Pergunta atual do contador: "${question}"
-Dados exatos filtrados (${rows.length} linhas):
+
+Resumo matemático exato já calculado sobre TODAS as ${rows.length} linhas filtradas (considerando EXCLUSIVAMENTE os itens que batem com o filtro, sem misturar outros materiais comprados/vendidos na mesma Nota Fiscal):
+${analyticalSummary}
+
+Amostra detalhada dos itens filtrados (até 60 linhas):
 ${sample}
 
-Responda sempre em Português do Brasil e formate valores monetários em Real Brasileiro (R$ 1.234,56). Liste de forma direta e exata os registros acima que atendem à pergunta do contador, sem inventar números.`;
+Instruções obrigatórias:
+1. Responda sempre em Português do Brasil claro e objetivo, formatando todos os valores monetários em Real Brasileiro (R$ 1.234,56) e quantidades no padrão brasileiro (1.234,56).
+2. Apresente primeiro o resumo executivo exato (quantidade total comprada/vendida do item, valor total exclusivo desses itens em R$, preço/custo médio e números das Notas Fiscais envolvidas) usando os totais verificados acima.
+3. Em seguida destaque as notas/fornecedores relevantes sem inventar nenhum número.`;
       answer = await callOllamaGenerate(analysisPrompt);
       return { answer, sql: sqlUsed, columns, rows, engine: ollama.provider || 'ollama', model: ollama.model };
     } catch (llmErr) {
@@ -889,6 +1086,8 @@ Responda sempre em Português do Brasil e formate valores monetários em Real Br
 module.exports = {
   validateSafeSelectSql,
   applyQuestionFilters,
+  extractSearchKeywords,
+  buildAnalyticalSummary,
   getAiSettings,
   saveAiSettings,
   getOllamaStatus,

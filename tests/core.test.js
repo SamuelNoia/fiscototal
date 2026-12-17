@@ -572,3 +572,30 @@ test('Agent self-update version comparison and release metadata work accurately'
   const relDisabled = buildAgentReleaseInfo({ db_config: { auto_update: false } });
   assert.equal(relDisabled.auto_update, false);
 });
+
+test('AI assistant isolates specific purchased item inside multi-item NF-es and computes exact BRL summary', () => {
+  const { applyQuestionFilters, extractSearchKeywords, buildAnalyticalSummary } = require('../src/services/aiAssistantService');
+
+  const question = 'preciso da relação de compra do produto bobina galvalume com o numero da nota fiscal da compra';
+  assert.deepEqual(extractSearchKeywords(question), ['bobina', 'galvalume']);
+
+  // Simulate multi-item NF-e #4510 (bobina + parafuso + telha galvalume) and NF-e #4588 (bobina + perfil)
+  const invoiceItems = [
+    { NUMERO_NF: '4510', PRODUTO: 'BOBINA GALVALUME 0,43MM AZ150', UN: 'KG', QUANTIDADE: '10.000,00', VL_TOTAL_ITEM: 'R$ 95.000,00' },
+    { NUMERO_NF: '4510', PRODUTO: 'PARAFUSO AUTO BROCANTE 5,5X25', UN: 'UN', QUANTIDADE: '5.000,00', VL_TOTAL_ITEM: 'R$ 3.500,00' },
+    { NUMERO_NF: '4510', PRODUTO: 'TELHA GALVALUME TRAPEZIO 6M', UN: 'PC', QUANTIDADE: '40,00', VL_TOTAL_ITEM: 'R$ 12.000,00' },
+    { NUMERO_NF: '4588', PRODUTO: 'BOBINA GALVALUME 0,50MM', UN: 'KG', QUANTIDADE: '2.500,00', VL_TOTAL_ITEM: 'R$ 23.750,00' },
+    { NUMERO_NF: '4588', PRODUTO: 'PERFIL U ENRIJECIDO 100X40', UN: 'PC', QUANTIDADE: '100,00', VL_TOTAL_ITEM: 'R$ 18.000,00' },
+  ];
+
+  const isolated = applyQuestionFilters(invoiceItems, question);
+  assert.equal(isolated.length, 2);
+  assert.equal(isolated[0].PRODUTO, 'BOBINA GALVALUME 0,43MM AZ150');
+  assert.equal(isolated[1].PRODUTO, 'BOBINA GALVALUME 0,50MM');
+
+  const summary = buildAnalyticalSummary(isolated);
+  assert.match(summary, /Notas Fiscais distintas: 2 \(NFs: 4510, 4588\)/);
+  assert.match(summary, /12\.500,00 KG/);
+  assert.match(summary, /R\$ 118\.750,00/);
+  assert.match(summary, /R\$ 9,50/);
+});
