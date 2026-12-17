@@ -26,6 +26,7 @@ const {
   sendToAnalysis,
   unmarkErpEntry,
   registerErpEntry,
+  bulkUpdateInvoiceStatus,
   logInvoiceAction,
 } = require('../services/invoiceService');
 const { syncCompanyWithSefaz, fetchInvoiceByAccessKey, manifestCiencia, simulateCompanyInvoices } = require('../services/sefazService');
@@ -1463,6 +1464,25 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
         updated_count: allUpdated.length,
         invoices: allUpdated,
       });
+    }
+
+    if (pathname === '/api/invoices/bulk-status' && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const body = await readJson(req);
+      const companyIds = await resolveScopedCompanyIds(user, body.company_id || 'all');
+      const result = await bulkUpdateInvoiceStatus({
+        companyIds,
+        actor: user,
+        filters: body.filters || {},
+        targetStatus: body.target_status,
+        notes: body.notes || '',
+      });
+      await writeSystemAudit(user, 'BULK_STATUS_UPDATE', 'invoices', String(body.company_id || 'all'), {
+        target_status: body.target_status,
+        from_status: body.filters?.from_status || 'all',
+        updated_count: result.updated_count,
+      });
+      return sendJson(res, 200, { ok: true, ...result });
     }
 
     const invRevalMatch = pathname.match(/^\/api\/invoices\/(\d+)\/revalidate$/);

@@ -940,6 +940,103 @@ async function logInvoiceAction({ invoiceId, companyId, actor, action, notes }) 
   );
 }
 
+async function bulkUpdateInvoiceStatus({ companyIds, actor, filters = {}, targetStatus, notes = '' }) {
+  const validStatuses = ['divergencia', 'em_analise', 'pronta_entrada', 'entrada_realizada'];
+  if (!validStatuses.includes(targetStatus)) {
+    throw Object.assign(new Error('Status de destino inválido.'), { statusCode: 400 });
+  }
+  if (!companyIds || companyIds.length === 0) {
+    return { updated_count: 0 };
+  }
+
+  return withTransaction(async (client) => {
+    const params = [companyIds];
+    const where = ['i.company_id = ANY($1::int[])'];
+
+    if (filters.operation_type === 'entrada' || filters.operation_type === 'saida') {
+      params.push(filters.operation_type);
+      where.push(`i.operation_type = $${params.length}`);
+    }
+    if (filters.doc_category === 'fiscal' || filters.doc_category === 'cupom') {
+      params.push(filters.doc_category);
+      where.push(`COALESCE(i.doc_category, 'fiscal') = $${params.length}`);
+    }
+    if (filters.from_status && filters.from_status !== 'all') {
+      if (filters.from_status === 'pending_all') {
+        where.push(`i.status IN ('divergencia', 'em_analise', 'pronta_entrada')`);
+      } else {
+        params.push(filters.from_status);
+        where.push(`i.status = $${params.length}`);
+      }
+    }
+    if (filters.q && String(filters.q).trim()) {
+      params.push(`%${String(filters.q).trim()}%`);
+      const idx = params.length;
+      where.push(
+        `(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx})`
+      );
+    }
+    const dateField = filters.date_field === 'received_at' ? 'received_at' : 'issued_at';
+    if (filters.from) {
+      const d = new Date(filters.from);
+      if (!Number.isNaN(d.getTime())) {
+        params.push(d);
+        where.push(`i.${dateField} >= $${params.length}`);
+      }
+    }
+    if (filters.to) {
+      const d = new Date(filters.to);
+      if (!Number.isNaN(d.getTime())) {
+        params.push(d);
+        where.push(`i.${dateField} <= $${params.length}`);
+      }
+    }
+
+    where.push(`i.status <> '${targetStatus}'`);
+
+    const sel = await client.query(
+      `SELECT i.id, i.company_id, i.status
+       FROM invoices i
+       WHERE ${where.join(' AND ')}
+       FOR UPDATE`,
+      params
+    );
+
+    if (sel.rows.length === 0) {
+      return { updated_count: 0 };
+    }
+
+    const ids = sel.rows.map((r) => r.id);
+    const trimmedNotes = String(notes || '').trim() || `Movimentação em lote para ${targetStatus} por ${actor.name}`;
+    const setResolved = targetStatus === 'pronta_entrada' || targetStatus === 'entrada_realizada';
+    const setEntered = targetStatus === 'entrada_realizada';
+
+    await client.query(
+      `UPDATE invoices
+       SET status = $1,
+           resolved_by = CASE WHEN $2 THEN COALESCE(resolved_by, $3) ELSE resolved_by END,
+           resolved_at = CASE WHEN $2 THEN COALESCE(resolved_at, NOW()) ELSE resolved_at END,
+           entered_by = CASE WHEN $4 THEN COALESCE(entered_by, $3) ELSE NULL END,
+           entered_at = CASE WHEN $4 THEN COALESCE(entered_at, NOW()) ELSE NULL END,
+           fiscal_notes = CASE WHEN $5 <> '' THEN $5 ELSE fiscal_notes END,
+           updated_at = NOW()
+       WHERE id = ANY($6::int[])`,
+      [targetStatus, setResolved, actor.id, setEntered, trimmedNotes, ids]
+    );
+
+    for (const row of sel.rows) {
+      await client.query(
+        `INSERT INTO invoice_history (
+          invoice_id, company_id, actor_id, actor_name, actor_role, action, from_status, to_status, notes
+        ) VALUES ($1, $2, $3, $4, $5, 'BULK_STATUS_CHANGE', $6, $7, $8)`,
+        [row.id, row.company_id, actor.id, actor.name, actor.role, row.status, targetStatus, trimmedNotes]
+      );
+    }
+
+    return { updated_count: sel.rows.length };
+  });
+}
+
 module.exports = {
   ingestParsedNFe,
   applyFiscalUpdate,
@@ -948,6 +1045,7 @@ module.exports = {
   sendToAnalysis,
   unmarkErpEntry,
   registerErpEntry,
+  bulkUpdateInvoiceStatus,
   logInvoiceAction,
   isSummaryInvoice,
   buildSummaryDivergence,

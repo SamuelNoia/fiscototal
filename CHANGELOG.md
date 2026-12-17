@@ -1,0 +1,45 @@
+# Histórico de Versões — FiscoTotal
+
+Todas as alterações relevantes do FiscoTotal são versionadas com tags SemVer (`vX.Y.Z`) no GitHub e publicadas automaticamente no GitHub Container Registry (GHCR).
+
+### Como usar uma versão específica no Docker (`docker-compose.yml`)
+Por padrão, `image: ghcr.io/samuelnoia/fiscototal:latest` sempre usa a versão mais recente. Para fixar uma versão específica, altere para a tag desejada:
+```yaml
+services:
+  app:
+    image: ghcr.io/samuelnoia/fiscototal:1.5.0
+```
+E execute `docker compose pull && docker compose up -d`.
+
+---
+
+## [1.5.0] - 2026-12-17
+### Adicionado
+- **Ação em Lote no Kanban (Compras e Vendas)**: barra para mover em lote todas as notas filtradas (por status de origem, pesquisa, tipo Fiscal/Cupom e período) para `Divergência`, `Em Análise`, `Pronta para Entrada / Venda Validada` ou `Entrada Realizada / Conferida` (`POST /api/invoices/bulk-status`), com registro individual no histórico de auditoria (`BULK_STATUS_CHANGE`).
+- **Versionamento & Histórico (`CHANGELOG.md`)**: histórico estruturado de versões com tags `v*` no GitHub Releases e imagens Docker versionadas no GHCR.
+
+## [1.4.0] - 2026-12-16
+### Adicionado
+- **Full-Text Search em Português no PostgreSQL**: índices `GIN` (`to_tsvector('portuguese', ...)`) em `company_erp_products` e `invoice_items` para buscas precisas com plural/acentos no **Chat IA Contábil**.
+- **Exportação PDF + Excel no Chat IA**: PDF em modo paisagem A4 com colunas proporcionais ao conteúdo, cabeçalho, bordas e paginação (`POST /api/ai/export-pdf`).
+- **Memória Conversacional & Filtros Numéricos**: suporte a perguntas de continuação (`history`) e filtros automáticos de estoque negativo/zerado/positivo com parser numérico brasileiro.
+- **Gerenciador de Modelos & Provedores de IA**: suporte ao **Ollama Offline** (trocar, baixar, apagar modelos) e provedores externos (**Google Gemini**, **Anthropic Claude**, **DeepSeek**, **OpenAI / Muse**).
+
+## [1.3.0] - 2026-12-16
+### Adicionado
+- **Kanban Compras & Kanban Vendas Separados** com suporte a **Compra Fiscal**, **Compra Cupom**, **Venda Fiscal** e **Venda Cupom**.
+- **Regras de Negócio por Direção (`applies_to`)**: aplicação segmentada para Compras, Vendas ou Ambas.
+- **SQLs Predefinidos com Carga Retroativa (6 Anos) e Snapshots**: ingestão automática de Produtos, Estoque, Compra Fiscal/Cupom e Venda Fiscal/Cupom para o PostgreSQL, permitindo que a IA funcione mesmo com o conector offline.
+- **Relatórios de Cruzamento**: Resumo Fiscal x Cupom, Cruzamento NCM / Grupo NCM, Cruzamento Compra x Venda por Item (com estoque atual) e Histórico Mensal (até 72 meses).
+
+## [1.2.0] - 2026-12-14
+### Adicionado
+- **Agente Conector Local (`fiscototal-agent.exe`)**: executável Windows autônomo (sem Node.js no cliente), multi-instância, fila offline em SQLite, sincronização a cada 15s, ícone na bandeja perto do relógio, serviço oculto e desinstalador `Desinstalar-FiscoTotal-Agent.bat`.
+- **Administração Remota do Conector**: configuração centralizada de Firebird (EcoCentauro) / MySQL (Eptus) / Pasta XML, descoberta de tabelas, SQLs predefinidos e exportação Excel.
+- **Base Legal & Normas**: upload de PDFs, CSVs e links públicos (STF/STJ/CONFAZ) com extração automática de NCM, CEST, CST, cClassTrib e ST.
+- **Chat IA Contábil Offline**: container `ollama` isolado na rede `fiscototal_net`.
+
+## [1.1.0] - 2026-12-12
+### Adicionado
+- Matriz Fiscal por Empresa (`company_ncm_catalog`) para auditoria de ST na compra/venda, `cClassTrib`, `IBS` e `CBS`.
+- Saldos Tributários (Créditos em Compras vs Débitos em Vendas) e relatórios avançados.

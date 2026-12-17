@@ -649,6 +649,40 @@ async function renderKanban(fixedOpType = null) {
       </div>
     </form>
 
+    ${
+      isAccountant
+        ? `<div class="card" style="padding:10px 14px;margin-bottom:12px">
+            <div class="row-gap" style="flex-wrap:wrap;gap:10px;align-items:flex-end">
+              <strong style="font-size:13px">Ação em Lote (notas do filtro):</strong>
+              <div class="field">
+                <label>Origem (Status Atual)</label>
+                <select id="bulk-from-status">
+                  <option value="pending_all">Todas pendentes (Divergência + Análise + Pronta)</option>
+                  <option value="divergencia">Somente Divergência</option>
+                  <option value="em_analise">Somente Em Análise</option>
+                  <option value="pronta_entrada">${isSales ? 'Somente Venda Validada' : 'Somente Pronta para Entrada'}</option>
+                  <option value="all">Todas do filtro (${invoices.length})</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>Mover para (Novo Status)</label>
+                <select id="bulk-target-status">
+                  <option value="entrada_realizada" selected>${isSales ? 'Conferida / Escriturada' : 'Entrada Realizada'}</option>
+                  <option value="pronta_entrada">${isSales ? 'Venda Validada' : 'Pronta para Entrada'}</option>
+                  <option value="em_analise">Em Análise Contábil</option>
+                  <option value="divergencia">${isSales ? 'Divergência na Venda' : 'Divergência'}</option>
+                </select>
+              </div>
+              <div class="field" style="flex:1;min-width:180px">
+                <label>Justificativa / Observação (opcional)</label>
+                <input id="bulk-notes" placeholder="Ex.: Conferência em lote pelo contador" />
+              </div>
+              <button type="button" id="kanban-bulk-apply" class="btn btn-success btn-sm">Aplicar Status em Lote</button>
+            </div>
+          </div>`
+        : ''
+    }
+
     <div class="kanban-board">
       ${columns
         .map((col) => {
@@ -782,6 +816,43 @@ async function renderKanban(fixedOpType = null) {
     state.kanbanFilters = { q: '', docCategory: '', from: '', to: '', dateField: 'issued_at' };
     await renderKanban(fixedOpType);
   });
+
+  const bulkBtn = document.getElementById('kanban-bulk-apply');
+  if (bulkBtn) {
+    bulkBtn.addEventListener('click', async () => {
+      const fromStatus = document.getElementById('bulk-from-status').value;
+      const targetStatus = document.getElementById('bulk-target-status').value;
+      const notes = document.getElementById('bulk-notes').value;
+      if (!window.confirm(`Deseja realmente mover todas as notas filtradas (${fromStatus}) para "${targetStatus}"?`)) {
+        return;
+      }
+      bulkBtn.disabled = true;
+      try {
+        const res = await api('/api/invoices/bulk-status', {
+          method: 'POST',
+          body: JSON.stringify({
+            company_id: state.selectedCompanyId,
+            target_status: targetStatus,
+            notes,
+            filters: {
+              from_status: fromStatus,
+              operation_type: effectiveOp || undefined,
+              doc_category: kf.docCategory || undefined,
+              q: kf.q.trim() || undefined,
+              date_field: kf.dateField || 'issued_at',
+              from: kf.from ? new Date(kf.from).toISOString() : undefined,
+              to: kf.to ? new Date(kf.to).toISOString() : undefined,
+            },
+          }),
+        });
+        toast(`${res.updated_count} nota(s) atualizada(s) em lote!`, 'success');
+        await renderKanban(fixedOpType);
+      } catch (err) {
+        toast(err.message, 'error');
+        bulkBtn.disabled = false;
+      }
+    });
+  }
 
   main.querySelectorAll('[data-kanban-open]').forEach((b) => {
     b.addEventListener('click', () => openInvoiceModal(Number(b.dataset.kanbanOpen)));
