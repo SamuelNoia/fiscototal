@@ -609,3 +609,69 @@ test('AI assistant extracts year filter cleanly and normalizes Google Gemini mod
   assert.equal(normalizeGoogleModelName('gemini-3.5-flash-lite'), 'gemini-2.5-flash');
   assert.equal(normalizeGoogleModelName('gemini-2.5-pro'), 'gemini-2.5-pro');
 });
+
+test('DANFE PDF generator prints real XML customer <dest> on outgoing sales invoices (saida)', () => {
+  const { generateDanfePdf } = require('../src/utils/pdfGenerator');
+
+  const pdfBuf = generateDanfePdf({
+    company: {
+      razao_social: 'W. SOUTO OLIVEIRA INDUSTRIA DE METAIS LTDA',
+      cnpj: '62552207000126',
+      uf: 'PA',
+      ie: '750501596',
+    },
+    invoice: {
+      access_key: '15261262552207000126550020000007991896262090',
+      nfe_number: '799',
+      series: '2',
+      issued_at: '2026-12-17T10:32:08-03:00',
+      operation_type: 'saida',
+      status: 'entrada_realizada',
+      supplier_name: 'W. SOUTO OLIVEIRA INDUSTRIA DE METAIS LTDA',
+      supplier_cnpj: '62552207000126',
+      supplier_ie: '750501596',
+      supplier_uf: 'PA',
+      total_products: 2936.36,
+      total_discount: 568.76,
+      total_value: 2367.6,
+      current_data: {
+        tp_nf: '1',
+        nature_op: 'VENDA DE MERCADORIA ESTADUAL - S.F / S.E',
+        dest_name: 'REFRIMAQUINAS COMERCIO DE MAQUINAS PECAS E EQUIPAM',
+        dest_cnpj: '54756989000197',
+        dest_ie: '159513766',
+        dest_uf: 'PA',
+        dest_address: {
+          logradouro: 'QUADRA TRINTA E SETE',
+          numero: '33',
+          complemento: 'LOTE 33',
+          bairro: 'NOVA MARABA',
+          municipio: 'Maraba',
+          uf: 'PA',
+          cep: '68506370',
+          fone: '9433235858',
+        },
+      },
+    },
+    items: [
+      {
+        item_number: 1,
+        product_code: '015595',
+        description: 'TELHA GALVALUME TRAPEZIO 3 MTS (0,43 MM)',
+        ncm: '73089010',
+        cfop: '5405',
+        cst_csosn: '500',
+        unit: 'UN',
+        quantity: 14,
+        unit_value: 183.3,
+        total_value: 2566.2,
+      },
+    ],
+  });
+
+  const pdfStr = pdfBuf.toString('latin1');
+  assert.match(pdfStr, /REFRIMAQUINAS COMERCIO DE MAQUINAS PECAS E EQUIPAM/);
+  assert.match(pdfStr, /54\.756\.989\/0001-97/);
+  assert.match(pdfStr, /159513766/);
+  assert.match(pdfStr, /FiscoTotal: VENDA CONFERIDA/);
+});

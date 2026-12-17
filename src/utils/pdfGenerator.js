@@ -188,11 +188,21 @@ function generateDanfePdf({ invoice, company, items, xmlDetails }) {
     drawText(margin + 5, y - 38, truncate(emitLine1 || `UF: ${invoice.supplier_uf || '-'}`, 42), 6.8);
     drawText(margin + 5, y - 49, truncate(emitLine2, 42), 6.8);
     drawText(margin + 5, y - 60, truncate(emitLine3, 42), 6.8);
-    const statusBadge = invoice.status === 'pronta_entrada'
-      ? 'FiscoTotal: PRONTA P/ ENTRADA'
-      : invoice.status === 'entrada_realizada'
-        ? 'FiscoTotal: ENTRADA REALIZADA'
-        : 'FiscoTotal: EM ANALISE FISCAL';
+    const isSaida =
+      invoice.operation_type === 'saida' ||
+      (String(snap.tp_nf || '1') === '1' &&
+        String(invoice.supplier_cnpj || '').replace(/\D/g, '') === String(company.cnpj || '').replace(/\D/g, ''));
+    const statusBadge = isSaida
+      ? invoice.status === 'pronta_entrada'
+        ? 'FiscoTotal: VENDA VALIDADA'
+        : invoice.status === 'entrada_realizada'
+          ? 'FiscoTotal: VENDA CONFERIDA'
+          : 'FiscoTotal: EM ANALISE FISCAL'
+      : invoice.status === 'pronta_entrada'
+        ? 'FiscoTotal: PRONTA P/ ENTRADA'
+        : invoice.status === 'entrada_realizada'
+          ? 'FiscoTotal: ENTRADA REALIZADA'
+          : 'FiscoTotal: EM ANALISE FISCAL';
     drawText(margin + 5, y - 82, statusBadge, 6.8, true, '0.05 0.42 0.25');
 
     // Middle: DANFE box
@@ -240,12 +250,17 @@ function generateDanfePdf({ invoice, company, items, xmlDetails }) {
     y -= r3H + 4;
 
     if (pageNum === 1) {
-      // DESTINATÁRIO / REMETENTE
+      // DESTINATÁRIO / REMETENTE — use XML <dest> fields first, falling back to company only for incoming purchases without dest
+      const destName = snap.dest_name || (isSaida ? 'CONSUMIDOR / DESTINATARIO NAO IDENTIFICADO' : company.razao_social || '-');
+      const destCnpj = snap.dest_cnpj ? formatCnpj(snap.dest_cnpj) : isSaida ? '-' : formatCnpj(company.cnpj);
+      const destUf = snap.dest_uf || dstAddr.uf || (isSaida ? '-' : company.uf || '-');
+      const destIe = snap.dest_ie || (isSaida ? '-' : company.ie || '-');
+
       drawText(margin, y - 6, 'DESTINATÁRIO / REMETENTE', 6.2, true, '0.18 0.22 0.3');
       y -= 8;
       const dh = 21;
-      drawLabeledBox(margin, y - dh, 330, dh, 'NOME / RAZÃO SOCIAL', truncate(company.razao_social, 56), 7.5);
-      drawLabeledBox(margin + 330, y - dh, 130, dh, 'CNPJ / CPF', formatCnpj(company.cnpj), 7.5);
+      drawLabeledBox(margin, y - dh, 330, dh, 'NOME / RAZÃO SOCIAL', truncate(destName, 56), 7.5);
+      drawLabeledBox(margin + 330, y - dh, 130, dh, 'CNPJ / CPF', destCnpj, 7.5);
       drawLabeledBox(margin + 460, y - dh, contentW - 460, dh, 'DATA DA EMISSÃO', fmtDateOnly(invoice.issued_at), 7.5);
       y -= dh;
 
@@ -257,9 +272,9 @@ function generateDanfePdf({ invoice, company, items, xmlDetails }) {
       y -= dh;
 
       drawLabeledBox(margin, y - dh, 200, dh, 'MUNICÍPIO', truncate(dstAddr.municipio || '-', 34), 7.2);
-      drawLabeledBox(margin + 200, y - dh, 40, dh, 'UF', company.uf || dstAddr.uf || '-', 7.2);
+      drawLabeledBox(margin + 200, y - dh, 40, dh, 'UF', destUf, 7.2);
       drawLabeledBox(margin + 240, y - dh, 100, dh, 'FONE / FAX', dstAddr.fone || '-', 7.2);
-      drawLabeledBox(margin + 340, y - dh, 120, dh, 'INSCRIÇÃO ESTADUAL', company.ie || snap.dest_ie || '-', 7.2);
+      drawLabeledBox(margin + 340, y - dh, 120, dh, 'INSCRIÇÃO ESTADUAL', destIe, 7.2);
       drawLabeledBox(margin + 460, y - dh, contentW - 460, dh, 'HORA ENTRADA/SAÍDA', fmtTimeOnly(snap.exit_at || invoice.issued_at), 7.2);
       y -= dh + 4;
 

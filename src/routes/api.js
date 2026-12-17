@@ -378,7 +378,12 @@ async function handleApi(req, res) {
       const recentRes = await query(
         `SELECT i.id, i.company_id, c.razao_social AS company_name, c.cnpj AS company_cnpj,
                 i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source,
-                i.supplier_cnpj, i.supplier_name, i.total_value, i.status, i.divergence_count,
+                i.operation_type, COALESCE(i.doc_category, 'fiscal') AS doc_category,
+                i.supplier_cnpj, i.supplier_name,
+                COALESCE(NULLIF(i.current_data->>'dest_name', ''), NULLIF(i.original_snapshot->>'dest_name', '')) AS dest_name,
+                COALESCE(NULLIF(i.current_data->>'dest_cnpj', ''), NULLIF(i.original_snapshot->>'dest_cnpj', '')) AS dest_cnpj,
+                COALESCE(NULLIF(i.current_data->>'dest_uf', ''), NULLIF(i.original_snapshot->>'dest_uf', '')) AS dest_uf,
+                i.total_value, i.status, i.divergence_count,
                 i.erp_protocol
          FROM invoices i
          JOIN companies c ON c.id = i.company_id
@@ -1304,7 +1309,7 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
         params.push(`%${search}%`);
         const idx = params.length;
         filters.push(
-          `(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx} OR c.razao_social ILIKE $${idx} OR c.cnpj ILIKE $${idx})`
+          `(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx} OR COALESCE(i.current_data->>'dest_name', '') ILIKE $${idx} OR COALESCE(i.current_data->>'dest_cnpj', '') ILIKE $${idx} OR c.razao_social ILIKE $${idx} OR c.cnpj ILIKE $${idx})`
         );
       }
       if (fromParam) {
@@ -1326,6 +1331,10 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
         `SELECT i.id, i.company_id, c.razao_social AS company_name, c.cnpj AS company_cnpj,
                 i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source,
                 i.operation_type, COALESCE(i.doc_category, 'fiscal') AS doc_category, i.supplier_cnpj, i.supplier_name, i.supplier_uf,
+                COALESCE(NULLIF(i.current_data->>'dest_name', ''), NULLIF(i.original_snapshot->>'dest_name', '')) AS dest_name,
+                COALESCE(NULLIF(i.current_data->>'dest_cnpj', ''), NULLIF(i.original_snapshot->>'dest_cnpj', '')) AS dest_cnpj,
+                COALESCE(NULLIF(i.current_data->>'dest_uf', ''), NULLIF(i.original_snapshot->>'dest_uf', '')) AS dest_uf,
+                COALESCE(NULLIF(i.current_data->>'dest_ie', ''), NULLIF(i.original_snapshot->>'dest_ie', '')) AS dest_ie,
                 i.total_products, i.total_icms, i.total_icms_st, i.total_ibs, i.total_cbs, i.total_value,
                 i.status, i.divergences, i.divergence_count, i.fiscal_notes,
                 i.original_snapshot->>'nature_op' AS nature_op,

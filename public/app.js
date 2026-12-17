@@ -335,7 +335,7 @@ async function renderDashboard() {
       if (st === 'fiscal_pending' && !['divergencia', 'em_analise'].includes(inv.status)) return false;
       if (st !== 'all' && st !== 'fiscal_pending' && inv.status !== st) return false;
       if (q) {
-        const hay = `${inv.nfe_number} ${inv.access_key} ${inv.supplier_name} ${inv.supplier_cnpj} ${inv.company_name}`.toLowerCase();
+        const hay = `${inv.nfe_number} ${inv.access_key} ${inv.supplier_name} ${inv.supplier_cnpj} ${inv.dest_name || ''} ${inv.dest_cnpj || ''} ${inv.company_name}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -353,8 +353,8 @@ async function renderDashboard() {
           <tr>
             <th>NF-e / Série</th>
             <th>Emissão</th>
-            <th>Destinatário (CNPJ)</th>
-            <th>Fornecedor</th>
+            <th>Emitente / Fornecedor</th>
+            <th>Destinatário / Cliente</th>
             <th>Valor Total</th>
             <th>Status</th>
             <th>Ações</th>
@@ -365,20 +365,30 @@ async function renderDashboard() {
             .map((inv) => {
               const canDownload = isAccountant || ['pronta_entrada', 'entrada_realizada'].includes(inv.status);
               const canEnter = inv.status === 'pronta_entrada';
+              const isSaida = inv.operation_type === 'saida';
+              const destLabel = isSaida
+                ? inv.dest_name || 'Consumidor Não Identificado'
+                : inv.company_name;
+              const destDoc = isSaida
+                ? inv.dest_cnpj
+                  ? `${fmtCnpj(inv.dest_cnpj)}${inv.dest_uf ? ` (${inv.dest_uf})` : ''}`
+                  : 'Cupom / Sem CNPJ'
+                : fmtCnpj(inv.company_cnpj);
               return `
                 <tr>
                   <td>
                     <strong>#${esc(inv.nfe_number)}</strong> <span class="muted-sm">S.${esc(inv.series)}</span>
+                    <div><span class="badge ${isSaida ? 'badge-em_analise' : 'badge-neutral'}" style="font-size:10px">${isSaida ? 'VENDA' : 'COMPRA'}</span></div>
                     <div class="mono muted-sm" title="${esc(inv.access_key)}">${esc(inv.access_key.slice(0, 12))}...${esc(inv.access_key.slice(-6))}</div>
                   </td>
                   <td>${fmtDate(inv.issued_at)}</td>
                   <td>
-                    <div>${esc(inv.company_name)}</div>
-                    <div class="mono muted-sm">${esc(fmtCnpj(inv.company_cnpj))}</div>
-                  </td>
-                  <td>
                     <div>${esc(inv.supplier_name)}</div>
                     <div class="mono muted-sm">${esc(fmtCnpj(inv.supplier_cnpj))} (${esc(inv.supplier_uf || '-')})</div>
+                  </td>
+                  <td>
+                    <div>${esc(destLabel)}</div>
+                    <div class="mono muted-sm">${esc(destDoc)}</div>
                   </td>
                   <td><strong>${fmtMoney(inv.total_value)}</strong></td>
                   <td>
@@ -704,8 +714,16 @@ async function renderKanban(fixedOpType = null) {
                             <strong>#${esc(inv.nfe_number)} <span class="badge ${inv.operation_type === 'saida' ? 'badge-em_analise' : 'badge-neutral'}" style="font-size:10px">${inv.operation_type === 'saida' ? (inv.doc_category === 'cupom' ? 'VENDA CUPOM' : 'VENDA FISCAL') : (inv.doc_category === 'cupom' ? 'COMPRA CUPOM' : 'COMPRA FISCAL')}</span></strong>
                             <strong>${fmtMoney(inv.total_value)}</strong>
                           </div>
-                          <div style="font-size:12.5px;font-weight:600">${esc(inv.supplier_name)}</div>
-                          <div class="muted-sm">Dest.: ${esc(inv.company_name)}</div>
+                          <div style="font-size:12.5px;font-weight:600">${
+                            inv.operation_type === 'saida'
+                              ? `Cliente: ${esc(inv.dest_name || 'Consumidor Não Identificado')}`
+                              : esc(inv.supplier_name)
+                          }</div>
+                          <div class="muted-sm">${
+                            inv.operation_type === 'saida'
+                              ? `Emit.: ${esc(inv.company_name)}`
+                              : `Dest.: ${esc(inv.company_name)}`
+                          }</div>
                           <div class="muted-sm">Emissão: ${fmtDate(inv.issued_at)}</div>
                           ${
                             inv.divergence_count > 0
@@ -960,14 +978,19 @@ async function openInvoiceModal(invoiceId) {
       return { ...sIt, ...it };
     });
 
+    const isSaida = invoice.operation_type === 'saida';
+    const destDisplayName = snap.dest_name || (isSaida ? 'Consumidor Não Identificado' : invoice.company_name);
+    const destDisplayCnpj = snap.dest_cnpj ? fmtCnpj(snap.dest_cnpj) : isSaida ? 'Sem CNPJ/CPF' : fmtCnpj(invoice.company_cnpj);
+    const destDisplayIe = snap.dest_ie || (isSaida ? '-' : invoice.company_ie || '-');
+
     const html = `
       <div class="row-gap" style="justify-content:space-between;background:var(--surface-alt);padding:12px;border-radius:8px;border:1px solid var(--border)">
         <div>
-          <div style="font-size:15px;font-weight:700">NF-e #${esc(invoice.nfe_number)} (Série ${esc(invoice.series)}) — ${esc(invoice.supplier_name)}</div>
+          <div style="font-size:15px;font-weight:700">NF-e #${esc(invoice.nfe_number)} (Série ${esc(invoice.series)}) — ${isSaida ? `Cliente: ${esc(destDisplayName)}` : esc(invoice.supplier_name)}</div>
           <div class="mono muted-sm">Chave: ${esc(invoice.access_key)}</div>
           <div class="muted-sm">Natureza Op.: ${esc(snap.nature_op || '-')} | Emissão: ${fmtDate(invoice.issued_at)} ${snap.protocol ? `| Protocolo: ${esc(snap.protocol)}` : ''}</div>
-          <div class="muted-sm">Emitente: ${esc(fmtCnpj(invoice.supplier_cnpj))} | IE: ${esc(invoice.supplier_ie || '-')} | End.: ${esc(fmtAddrLine(snap.supplier_address))}</div>
-          <div class="muted-sm">Destinatário: ${esc(invoice.company_name)} (${esc(fmtCnpj(invoice.company_cnpj))}) | IE: ${esc(invoice.company_ie || snap.dest_ie || '-')} | End.: ${esc(fmtAddrLine(snap.dest_address))}</div>
+          <div class="muted-sm">Emitente: ${esc(invoice.supplier_name)} (${esc(fmtCnpj(invoice.supplier_cnpj))}) | IE: ${esc(invoice.supplier_ie || '-')} | End.: ${esc(fmtAddrLine(snap.supplier_address))}</div>
+          <div class="muted-sm">Destinatário: ${esc(destDisplayName)} (${esc(destDisplayCnpj)}) | IE: ${esc(destDisplayIe)} | End.: ${esc(fmtAddrLine(snap.dest_address))}</div>
         </div>
         <div class="stack-sm" style="align-items:flex-end">
           ${statusBadgeHtml(invoice)}

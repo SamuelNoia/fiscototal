@@ -973,7 +973,7 @@ async function bulkUpdateInvoiceStatus({ companyIds, actor, filters = {}, target
       params.push(`%${String(filters.q).trim()}%`);
       const idx = params.length;
       where.push(
-        `(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx})`
+        `(i.nfe_number ILIKE $${idx} OR i.access_key ILIKE $${idx} OR i.supplier_name ILIKE $${idx} OR i.supplier_cnpj ILIKE $${idx} OR COALESCE(i.current_data->>'dest_name', '') ILIKE $${idx} OR COALESCE(i.current_data->>'dest_cnpj', '') ILIKE $${idx})`
       );
     }
     const dateField = filters.date_field === 'received_at' ? 'received_at' : 'issued_at';
