@@ -58,6 +58,14 @@ async function saveAiSettings({ provider, model, apiKey, customBaseUrl, actor })
   return getAiSettings();
 }
 
+function normalizeGoogleModelName(rawModel) {
+  const m = String(rawModel || '').trim();
+  if (!m || /^gemini-3\.5/i.test(m) || /^qwen|^llama|^mistral/i.test(m)) {
+    return 'gemini-2.5-flash';
+  }
+  return m;
+}
+
 const FORBIDDEN_SQL_RE = /\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|GRANT|REVOKE|CREATE|COPY|EXECUTE|CALL|DO|PG_SLEEP|PG_READ_FILE|PG_LS_DIR|SET|VACUUM|ANALYZE)\b/i;
 
 function stripSqlFences(raw) {
@@ -103,7 +111,10 @@ async function getOllamaStatus() {
     ollamaOnline = false;
   }
 
-  const activeModel = settings.model || config.ollamaModel;
+  const activeModel =
+    settings.provider === 'google'
+      ? normalizeGoogleModelName(settings.model)
+      : settings.model || config.ollamaModel;
   const baseModel = activeModel.split(':')[0];
   const ollamaModelInstalled = models.some((m) => m === activeModel || m.startsWith(`${baseModel}:`));
   const isCloudReady = settings.provider !== 'ollama' && Boolean(settings.apiKey);
@@ -156,19 +167,28 @@ async function callOllamaGenerate(prompt, timeoutMs = 90000) {
   const model = settings.model || config.ollamaModel;
 
   if (provider === 'google') {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.apiKey)}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.1 },
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error((data.error && data.error.message) || `Google Gemini HTTP ${res.status}`);
-    return String(data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+    const primaryModel = normalizeGoogleModelName(model);
+    const candidates = primaryModel === 'gemini-2.5-flash' ? [primaryModel, 'gemini-2.0-flash'] : [primaryModel, 'gemini-2.5-flash', 'gemini-2.0-flash'];
+    let lastErr = null;
+    for (const cand of candidates) {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cand)}:generateContent?key=${encodeURIComponent(settings.apiKey)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { temperature: 0.1 },
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        return String(data.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+      }
+      lastErr = new Error((data.error && data.error.message) || `Google Gemini HTTP ${res.status}`);
+      if (res.status !== 404) throw lastErr;
+    }
+    throw lastErr || new Error('Falha ao consultar Google Gemini.');
   }
 
   if (provider === 'anthropic') {
@@ -415,6 +435,13 @@ async function runDeterministicQuery(question, companyIds) {
         return `TRANSLATE(LOWER(COALESCE(it.description, '') || ' ' || COALESCE(it.product_code, '') || ' ' || COALESCE(it.ncm, '') || ' ' || COALESCE(it.ean_gtin, '')), 'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc') LIKE $${params.length}`;
       });
 
+      const yearFilterVal = extractYearFilter(q);
+      let yearClause = '';
+      if (yearFilterVal) {
+        params.push(yearFilterVal);
+        yearClause = `AND EXTRACT(YEAR FROM i.issued_at AT TIME ZONE 'America/Sao_Paulo')::int = $${params.length}`;
+      }
+
       let opFilter = '';
       let opTitle = 'Compras e Vendas';
       if (wantsPurchase && !wantsSale) {
@@ -448,6 +475,7 @@ async function runDeterministicQuery(question, companyIds) {
         JOIN invoices i ON i.id = it.invoice_id
         WHERE i.company_id = ANY($1::int[])
           ${opFilter}
+          ${yearClause}
           AND ${likeClauses.join(' AND ')}
         ORDER BY i.issued_at DESC, i.nfe_number DESC, it.item_number ASC
         LIMIT 500`;
@@ -646,6 +674,13 @@ function buildAnalyticalSummary(rows) {
   return lines.join('\n');
 }
 
+function extractYearFilter(question) {
+  const s = String(question || '');
+  if (/\bncm\s*\d{4}\b/i.test(s)) return null;
+  const m = s.match(/\b(20[1-3]\d)\b/);
+  return m ? Number(m[1]) : null;
+}
+
 function extractSearchKeywords(question) {
   const qNorm = String(question || '')
     .toLowerCase()
@@ -654,6 +689,7 @@ function extractSearchKeywords(question) {
   const stopWords = new Set([
     'quais', 'qual', 'que', 'sao', 'esta', 'estao', 'produto', 'produtos', 'item', 'itens',
     'venda', 'vendas', 'vendido', 'vendidos', 'compra', 'compras', 'comprado', 'comprados',
+    'comprada', 'compradas', 'vendida', 'vendidas',
     'com', 'sem', 'por', 'para', 'dos', 'das', 'nos', 'nas', 'mais', 'menos', 'mostre',
     'liste', 'listar', 'lista', 'buscar', 'todos', 'todas', 'tem', 'nesse', 'neste', 'mes',
     'empresa', 'dados', 'tabela', 'comparativo', 'estoque', 'negativo', 'negativos',
@@ -668,13 +704,16 @@ function extractSearchKeywords(question) {
     'relacao', 'numero', 'numeros', 'nota', 'notas', 'fiscal', 'fiscais', 'nfe', 'cupom',
     'cupons', 'fornecedor', 'fornecedores', 'cliente', 'clientes', 'comprei', 'vendi',
     'material', 'materiais', 'outro', 'outros', 'outra', 'outras', 'junto', 'total',
-    'totais', 'resultado', 'resultados', 'obtido', 'obter', 'apenas', 'somente', 'exclusivo',
+    'totais', 'resultado', 'resultados', 'obtido', 'obter', 'exclusivo',
     'entrada', 'entradas', 'saida', 'saidas', 'periodo', 'ano', 'anos',
+    'teve', 'tiveram', 'houve', 'houveram', 'existe', 'existem', 'foi', 'foram',
+    'algum', 'alguma', 'alguns', 'algumas', 'durante', 'referente', 'sobre', 'quanto',
+    'quantos', 'quantas', 'adquirido', 'adquirida', 'adquiridos', 'adquiridas',
   ]);
   return qNorm
     .replace(/[?!.,;:'"]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 3 && !stopWords.has(w))
+    .filter((w) => w.length >= 3 && !stopWords.has(w) && !/^20[1-3]\d$/.test(w))
     .map((w) => (w.length >= 5 ? w.replace(/oes$/i, 'ao').replace(/s$/i, '') : w));
 }
 
@@ -999,8 +1038,9 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
             sql: agentSql,
             columns: [],
             rows: [],
-            engine: ollama.online && ollama.modelInstalled ? 'ollama' : 'local_analytical',
-            model: ollama.model,
+            engine: ollama.online && ollama.modelInstalled ? ollama.provider || 'ollama' : 'local_analytical',
+            provider: ollama.provider,
+            model: ollama.online && ollama.modelInstalled ? ollama.model : 'analitico-local',
           };
         }
       } else {
@@ -1022,16 +1062,37 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
         const snapInfo = snaps.length > 0
           ? `Snapshots sincronizados: ${snaps.map((s) => `${s.dataset_name} (${s.row_count} linhas)`).join(', ')}.`
           : 'Nenhum snapshot SQL sincronizado ainda.';
+        let emptyAnswer =
+          `Não foram encontradas notas/registros que atendam a "${question}" no banco atual desta empresa ` +
+          `(NF-es de Compra importadas: ${st.total_compras} | NF-es de Venda importadas: ${st.total_vendas} | Produtos cadastrados: ${st.total_prod}). ${snapInfo}`;
+
+        if (ollama.online && ollama.modelInstalled) {
+          try {
+            const zeroPrompt = `Você é um auditor fiscal e contábil brasileiro sênior respondendo em Português do Brasil no sistema FiscoTotal.
+Pergunta do contador: "${question}"
+
+Situação real verificada agora no banco de dados PostgreSQL desta empresa:
+- Resultado da busca para o filtro pedido: 0 registros encontrados.
+- Total de NF-es de Compra (entradas) importadas no banco desta empresa: ${st.total_compras}
+- Total de NF-es de Venda (saídas) importadas no banco desta empresa: ${st.total_vendas}
+- Total de Produtos no cadastro sincronizado: ${st.total_prod}
+- ${snapInfo}
+
+Responda de forma natural, direta e educada ao contador em Português do Brasil explicando exatamente por que não retornou registros (por exemplo, se a pergunta for sobre compras e o banco ainda estiver com 0 NF-es de Compra importadas, explique que ainda não há notas de entrada importadas no FiscoTotal para esta empresa e oriente importar os XMLs de compra/SEFAZ A1 ou cadastrar o SQL de Compra Fiscal no conector). Não use asteriscos excessivos nem invente dados.`;
+            emptyAnswer = await callOllamaGenerate(zeroPrompt);
+          } catch (llmErr) {
+            emptyAnswer += `\n\n[Aviso IA (${ollama.model}): ${llmErr.message}]`;
+          }
+        }
+
         return {
-          answer:
-            `Não foram encontradas notas/registros que atendam exatamente a "${question}" no FiscoTotal ` +
-            `(NF-es de Compra no banco: ${st.total_compras} | NF-es de Venda: ${st.total_vendas} | Produtos cadastrados: ${st.total_prod}). ${snapInfo}\n` +
-            `Caso esteja buscando Notas de Compra do ERP que ainda não foram importadas via XML/SEFAZ, cadastre o SQL de **Compra Fiscal** em **Empresas & SEFAZ → Conectores / Logs → Banco & SQLs** e clique em **Sincronizar Agora**.`,
+          answer: emptyAnswer,
           sql: sqlUsed,
           columns: [],
           rows: [],
-          engine: ollama.online && ollama.modelInstalled ? 'ollama' : 'local_analytical',
-          model: ollama.model,
+          engine: ollama.online && ollama.modelInstalled ? ollama.provider || 'ollama' : 'local_analytical',
+          provider: ollama.provider,
+          model: ollama.online && ollama.modelInstalled ? ollama.model : 'analitico-local',
         };
       }
     }
@@ -1040,12 +1101,13 @@ async function askAccountingAssistant({ question, companyIds, history = [] }) {
   const columns = rows.length > 0 ? Object.keys(rows[0]) : [];
   if (rows.length === 0) {
     return {
-      answer: `${title} (${sourceLabel}): nenhum registro atendeu ao filtro solicitado (ex.: verifique se existem itens ativos com estoque negativo nos dados sincronizados).`,
+      answer: `${title} (${sourceLabel}): nenhum registro atendeu ao filtro solicitado.`,
       sql: sqlUsed,
       columns: [],
       rows: [],
       engine: ollama.online && ollama.modelInstalled ? ollama.provider || 'ollama' : 'local_analytical',
-      model: ollama.model,
+      provider: ollama.provider,
+      model: ollama.online && ollama.modelInstalled ? ollama.model : 'analitico-local',
     };
   }
 
@@ -1074,20 +1136,38 @@ Instruções obrigatórias:
 2. Apresente primeiro o resumo executivo exato (quantidade total comprada/vendida do item, valor total exclusivo desses itens em R$, preço/custo médio e números das Notas Fiscais envolvidas) usando os totais verificados acima.
 3. Em seguida destaque as notas/fornecedores relevantes sem inventar nenhum número.`;
       answer = await callOllamaGenerate(analysisPrompt);
-      return { answer, sql: sqlUsed, columns, rows, engine: ollama.provider || 'ollama', model: ollama.model };
+      return {
+        answer,
+        sql: sqlUsed,
+        columns,
+        rows,
+        engine: ollama.provider || 'ollama',
+        provider: ollama.provider,
+        model: ollama.model,
+      };
     } catch (llmErr) {
-      answer += `\n\n[Aviso IA (${ollama.provider}): ${llmErr.message}]`;
+      answer += `\n\n[Aviso IA (${ollama.model || ollama.provider}): ${llmErr.message}]`;
     }
   }
 
-  return { answer, sql: sqlUsed, columns, rows, engine: 'local_analytical', model: ollama.model };
+  return {
+    answer,
+    sql: sqlUsed,
+    columns,
+    rows,
+    engine: 'local_analytical',
+    provider: ollama.provider,
+    model: 'analitico-local',
+  };
 }
 
 module.exports = {
   validateSafeSelectSql,
   applyQuestionFilters,
   extractSearchKeywords,
+  extractYearFilter,
   buildAnalyticalSummary,
+  normalizeGoogleModelName,
   getAiSettings,
   saveAiSettings,
   getOllamaStatus,

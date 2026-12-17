@@ -5384,11 +5384,13 @@ async function renderAiChatView() {
   const status = await api('/api/ai/status');
   const isAdmin = state.user.role === 'admin';
 
+  const formatAiText = (txt) => esc(txt || '').replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+
   const statusBadge = status.online
     ? status.modelInstalled
-      ? `<span class="badge badge-pronta_entrada">${esc(status.provider === 'ollama' ? 'Ollama Offline Ativo' : `IA Externa (${status.provider})`)} (${esc(status.model)})</span>`
+      ? `<span class="badge badge-pronta_entrada">${esc(status.provider === 'ollama' ? 'Ollama Offline Ativo' : `IA Ativa (${status.provider})`)} — ${esc(status.model)}</span>`
       : `<span class="badge badge-em_analise">Ollama Conectado — Modelo "${esc(status.model)}" ainda não baixado</span>`
-    : `<span class="badge badge-neutral">Modo Analítico Local (${esc(status.provider || 'ollama')} offline)</span>`;
+    : `<span class="badge badge-neutral">Modo Analítico Local (${esc(status.model || status.provider || 'offline')})</span>`;
 
   const main = document.getElementById('main-content');
   main.innerHTML = `
@@ -5425,7 +5427,7 @@ async function renderAiChatView() {
                   (msg, idx) => `
               <div style="padding:12px;border-radius:8px;background:${msg.role === 'user' ? '#eff6ff' : '#ffffff'};border:1px solid var(--border)">
                 <div class="row-gap" style="justify-content:space-between;margin-bottom:6px">
-                  <strong>${msg.role === 'user' ? 'Contador' : 'Assistente FiscoTotal (' + esc(msg.engine || 'local') + ')'}</strong>
+                  <strong>${msg.role === 'user' ? 'Contador' : 'Assistente FiscoTotal (' + esc(msg.model || msg.engine || 'analitico-local') + ')'}</strong>
                   <div class="row-gap">
                     ${
                       msg.rows && msg.rows.length > 0
@@ -5439,7 +5441,7 @@ async function renderAiChatView() {
                     }
                   </div>
                 </div>
-                <div style="white-space:pre-wrap;font-size:13.5px">${esc(msg.text)}</div>
+                <div style="white-space:pre-wrap;font-size:13.5px;line-height:1.5">${msg.role === 'assistant' ? formatAiText(msg.text) : esc(msg.text)}</div>
                 ${
                   msg.sql
                     ? `<details style="margin-top:8px"><summary class="muted-sm" style="cursor:pointer">Ver SQL executado</summary><pre class="mono" style="font-size:11px;background:#0f172a;color:#e2e8f0;padding:8px;border-radius:6px;overflow:auto">${esc(msg.sql)}</pre></details>`
@@ -5582,6 +5584,8 @@ async function renderAiChatView() {
         columns: res.columns || [],
         rows: res.rows || [],
         engine: res.engine,
+        provider: res.provider,
+        model: res.model,
       });
       await renderAiChatView();
       const feed = document.getElementById('ai-chat-feed');
@@ -5673,7 +5677,7 @@ async function openAiSettingsModal(status) {
   const cloudWrap = document.getElementById('ais-cloud-fields');
   const defaultModels = {
     ollama: 'qwen2.5:3b',
-    google: 'gemini-3.5-flash-lite',
+    google: 'gemini-2.5-flash',
     anthropic: 'claude-sonnet-4-20250514',
     deepseek: 'deepseek-chat',
     openai: 'gpt-4o-mini',

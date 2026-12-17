@@ -599,3 +599,13 @@ test('AI assistant isolates specific purchased item inside multi-item NF-es and 
   assert.match(summary, /R\$ 118\.750,00/);
   assert.match(summary, /R\$ 9,50/);
 });
+
+test('AI assistant extracts year filter cleanly and normalizes Google Gemini model name', () => {
+  const { extractSearchKeywords, extractYearFilter, normalizeGoogleModelName } = require('../src/services/aiAssistantService');
+
+  const q = 'no ano de 2026 teve compra de ZINCO GALVALUME?';
+  assert.equal(extractYearFilter(q), 2026);
+  assert.deepEqual(extractSearchKeywords(q), ['zinco', 'galvalume']);
+  assert.equal(normalizeGoogleModelName('gemini-3.5-flash-lite'), 'gemini-2.5-flash');
+  assert.equal(normalizeGoogleModelName('gemini-2.5-pro'), 'gemini-2.5-pro');
+});
