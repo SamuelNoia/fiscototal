@@ -2855,8 +2855,7 @@ async function openConnectorAdminModal(company, connector) {
           <div class="field">
             <label>Tipo / Destino no FiscoTotal</label>
             <select id="ca-sql-role">
-              <option value="produtos">Produtos (Cadastro + Preço)</option>
-              <option value="estoque">Estoque Atual</option>
+              <option value="produtos">Produtos</option>
               <option value="compra_fiscal">Compra Fiscal</option>
               <option value="compra_cupom">Compra Cupom</option>
               <option value="venda_fiscal">Venda Fiscal</option>
@@ -3015,11 +3014,8 @@ async function openConnectorAdminModal(company, connector) {
     const dt6 = d6.toISOString().slice(0, 10);
     const templates = {
       produtos: isMy
-        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, ncm AS NCM, cest AS CEST, cst AS CST, preco_venda AS PRECO_VENDA, custo AS CUSTO_FINAL, estoque AS ESTOQUE FROM produtos LIMIT 5000'
-        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, PG.CODIGOBARRA AS CODBARRAS, P.CUSTOFINAL AS CUSTO_FINAL, P.PRPRATICADO AS PRECO_VENDA, P.ESTDISPONIVEL AS ESTOQUE, P.ATIVO AS ATIVO FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
-      estoque: isMy
-        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, estoque AS ESTOQUE_DISPONIVEL FROM produtos LIMIT 5000'
-        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, P.ESTDISPONIVEL AS ESTOQUE_DISPONIVEL FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
+        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, estoque AS ESTOQUE, ean AS COD_BARRAS, ncm AS NCM, preco_venda AS PRECO_VENDA, custo AS CUSTO_FINAL FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, P.ESTDISPONIVEL AS ESTOQUE, PG.CODIGOBARRA AS COD_BARRAS, PG.CLASSIFICACAOFISCAL AS NCM, PG.CODIGOFABRICA AS COD_FABRICA, PG.REFERENCIA AS REFERENCIA, P.CUSTOFABRICA AS CUSTO_FABRICA, P.CUSTOFINAL AS CUSTO_FINAL, P.MARGEMLUCRO AS MARGEM, P.PRPRATICADO AS PRECO_VENDA, P.ATIVO AS ATIVO FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
       compra_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
       compra_cupom: `SELECT FIRST 5000 DOC_ID AS NUMERO_DOC, DATA AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
       venda_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, CLIENTE AS CLIENTE, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
@@ -3129,7 +3125,7 @@ async function openConnectorAdminModal(company, connector) {
     b.addEventListener('click', () => {
       const q = queries.find((x) => x.id === Number(b.dataset.sqlLoad));
       if (q) {
-        document.getElementById('ca-sql-role').value = q.query_role || 'custom';
+        document.getElementById('ca-sql-role').value = q.query_role === 'estoque' ? 'produtos' : (q.query_role || 'custom');
         document.getElementById('ca-sql-name').value = q.name;
         document.getElementById('ca-sql-interval').value = String(q.sync_interval_minutes || 0);
         document.getElementById('ca-sql-desc').value = q.description || '';
@@ -4146,8 +4142,7 @@ async function openConnectorAdminModal(company, connector) {
           <div class="field">
             <label>Tipo / Destino no FiscoTotal</label>
             <select id="ca-sql-role">
-              <option value="produtos">Produtos (Cadastro + Preço)</option>
-              <option value="estoque">Estoque Atual</option>
+              <option value="produtos">Produtos</option>
               <option value="compra_fiscal">Compra Fiscal</option>
               <option value="compra_cupom">Compra Cupom</option>
               <option value="venda_fiscal">Venda Fiscal</option>
@@ -4306,11 +4301,8 @@ async function openConnectorAdminModal(company, connector) {
     const dt6 = d6.toISOString().slice(0, 10);
     const templates = {
       produtos: isMy
-        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, ncm AS NCM, cest AS CEST, cst AS CST, preco_venda AS PRECO_VENDA, custo AS CUSTO_FINAL, estoque AS ESTOQUE FROM produtos LIMIT 5000'
-        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, PG.CODIGOBARRA AS CODBARRAS, P.CUSTOFINAL AS CUSTO_FINAL, P.PRPRATICADO AS PRECO_VENDA, P.ESTDISPONIVEL AS ESTOQUE, P.ATIVO AS ATIVO FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
-      estoque: isMy
-        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, estoque AS ESTOQUE_DISPONIVEL FROM produtos LIMIT 5000'
-        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, P.ESTDISPONIVEL AS ESTOQUE_DISPONIVEL FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
+        ? 'SELECT codigo AS CODIGO, descricao AS DESCRICAO, estoque AS ESTOQUE, ean AS COD_BARRAS, ncm AS NCM, preco_venda AS PRECO_VENDA, custo AS CUSTO_FINAL FROM produtos LIMIT 5000'
+        : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, P.ESTDISPONIVEL AS ESTOQUE, PG.CODIGOBARRA AS COD_BARRAS, PG.CLASSIFICACAOFISCAL AS NCM, PG.CODIGOFABRICA AS COD_FABRICA, PG.REFERENCIA AS REFERENCIA, P.CUSTOFABRICA AS CUSTO_FABRICA, P.CUSTOFINAL AS CUSTO_FINAL, P.MARGEMLUCRO AS MARGEM, P.PRPRATICADO AS PRECO_VENDA, P.ATIVO AS ATIVO FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
       compra_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
       compra_cupom: `SELECT FIRST 5000 DOC_ID AS NUMERO_DOC, DATA AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
       venda_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, CLIENTE AS CLIENTE, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
@@ -4420,7 +4412,7 @@ async function openConnectorAdminModal(company, connector) {
     b.addEventListener('click', () => {
       const q = queries.find((x) => x.id === Number(b.dataset.sqlLoad));
       if (q) {
-        document.getElementById('ca-sql-role').value = q.query_role || 'custom';
+        document.getElementById('ca-sql-role').value = q.query_role === 'estoque' ? 'produtos' : (q.query_role || 'custom');
         document.getElementById('ca-sql-name').value = q.name;
         document.getElementById('ca-sql-interval').value = String(q.sync_interval_minutes || 0);
         document.getElementById('ca-sql-desc').value = q.description || '';

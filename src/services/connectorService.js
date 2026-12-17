@@ -636,7 +636,7 @@ function mapRowsToErpProducts(rows) {
       const activeFlag = rawActive === 'NAO' || rawActive === 'NÃO' || rawActive === 'N' || rawActive === '0' ? 'N' : 'S';
       return {
         erp_code: code,
-        ean_gtin: String(pickField(r, ['ean_gtin', 'ean', 'codbarras', 'codigobarra', 'cod_barras', 'codigo_barras', 'gtin', 'ean13'], '')).trim(),
+        ean_gtin: String(pickField(r, ['ean_gtin', 'ean', 'codbarras', 'codbarra', 'cod_barra', 'codigobarra', 'cod_barras', 'codigo_barras', 'gtin', 'ean13'], '')).trim(),
         description: desc,
         ncm: String(pickField(r, ['ncm', 'codncm', 'clasfiscal', 'classificacaofiscal'], '')).trim(),
         cest: String(pickField(r, ['cest'], '')).trim(),
@@ -644,7 +644,7 @@ function mapRowsToErpProducts(rows) {
         cfop_default: String(pickField(r, ['cfop_default', 'cfop'], '')).trim(),
         c_class_trib: String(pickField(r, ['c_class_trib', 'classtrib'], '')).trim(),
         unit: String(pickField(r, ['unit', 'unidade', 'und', 'un'], 'UN')).trim(),
-        sale_price: parseBrNumber(pickField(r, ['sale_price', 'vl_preco_venda', 'vl_venda', 'preco_venda', 'prpraticado', 'precovenda', 'preco', 'valor_venda'], 0)),
+        sale_price: parseBrNumber(pickField(r, ['sale_price', 'vl_preco_venda', 'vl_venda', 'preco_venda', 'venda', 'prpraticado', 'precovenda', 'preco', 'valor_venda'], 0)),
         cost_price: parseBrNumber(pickField(r, ['cost_price', 'vl_custo_final', 'custo_final', 'custofinal', 'vl_custo_fab', 'custo_fabrica', 'custofabrica', 'custo'], 0)),
         stock_qty: parseBrNumber(pickField(r, ['stock_qty', 'estoque_disponivel', 'qtd_estoque', 'estoque_atual', 'estdisponivel', 'estoque', 'saldo', 'qtde'], 0)),
         active_flag: activeFlag,

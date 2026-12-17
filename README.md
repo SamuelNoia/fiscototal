@@ -33,7 +33,7 @@ flowchart LR
   - **Conector Local Autônomo (`FiscoTotal Agent` Windows `.exe`)**:
     - Conecta **EcoCentauro (Firebird)**, **Eptus (MySQL)** e **Pastas Locais de XML** (com varredura recursiva automática de subpastas por **Ano / Mês / Série**, ex.: `Processos-Exportar\2026\12\Serie_002\0000`) via **HTTPS de saída (443)** sem abrir portas e sem VPN.
     - **Auto-Update Remoto pelo Servidor**: atualiza o executável do cliente automaticamente em segundo plano (ou com 1 clique no botão **Atualizar Agente** do portal), sem precisar acessar o servidor do cliente.
-    - **SQLs Predefinidos & Sincronização Agendada**: consultas remotas para Produtos, Estoque Atual, Compra/Venda Fiscal e Cupom em **Português do Brasil** e **Real Brasileiro (`R$`)**, com exportação direta para Excel (`.csv`).
+    - **SQLs Predefinidos & Sincronização Agendada**: consultas remotas para Produtos, Compra/Venda Fiscal e Cupom em **Português do Brasil** e **Real Brasileiro (`R$`)**, com exportação direta para Excel (`.csv`).
   - **Assistente Contábil IA (Ollama Local ou Cloud)**: auditoria conversacional em Português do Brasil sobre compras, vendas, estoque negativo/zerado, NCMs, ICMS-ST e Reforma Tributária (IBS/CBS), com exportação de relatórios em PDF.
   - Simulador embutido de NF-e para homologação e treinamento.
 - **Separação clara entre Painel do Contador e Painel de Operação Interna**:
