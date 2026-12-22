@@ -20,6 +20,7 @@ const { parsePfxBuffer } = require('../utils/pfxHelper');
 const { generateDanfePdf, generateAiReportPdf } = require('../utils/pdfGenerator');
 const {
   ingestParsedNFe,
+  attachPdfToInvoice,
   applyFiscalUpdate,
   revalidateInvoice,
   revalidateCompanyInvoices,
@@ -302,11 +303,12 @@ async function handleApi(req, res) {
       }
 
       if (pathname === '/api/connector/push-invoices' && method === 'POST') {
-        const body = await readJson(req, 25 * 1024 * 1024);
+        const body = await readJson(req, 40 * 1024 * 1024);
         const resIngest = await ingestConnectorInvoices({
           connector,
           company,
           xmls: Array.isArray(body.xmls) ? body.xmls : [],
+          pdfs: Array.isArray(body.pdfs) ? body.pdfs : [],
           invoices: Array.isArray(body.invoices) ? body.invoices : [],
         });
         return sendJson(res, 200, { ok: true, ...resIngest });
@@ -486,7 +488,13 @@ async function handleApi(req, res) {
 
       const recentRes = await query(
         `SELECT i.id, i.company_id, c.razao_social AS company_name, c.cnpj AS company_cnpj,
-                i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source,
+                i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source, i.import_origin, i.nsu,
+                (COALESCE(i.raw_xml, '') <> '') AS has_xml,
+                (COALESCE(i.pdf_base64, '') <> '') AS has_pdf,
+                i.pdf_source, i.xml_filename, i.pdf_filename,
+                i.xml_comparison->>'status' AS xml_comp_status,
+                COALESCE((i.xml_comparison->>'difference_count')::int, 0) AS xml_comp_diffs,
+                COALESCE(NULLIF(i.current_data->>'order_number', ''), NULLIF(i.original_snapshot->>'order_number', '')) AS order_number,
                 i.operation_type, COALESCE(i.doc_category, 'fiscal') AS doc_category,
                 i.supplier_cnpj, i.supplier_name,
                 COALESCE(NULLIF(i.current_data->>'dest_name', ''), NULLIF(i.original_snapshot->>'dest_name', '')) AS dest_name,
@@ -1394,7 +1402,13 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
 
       const listRes = await query(
         `SELECT i.id, i.company_id, c.razao_social AS company_name, c.cnpj AS company_cnpj,
-                i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source,
+                i.access_key, i.nfe_number, i.series, i.issued_at, i.received_at, i.source, i.import_origin, i.nsu,
+                (COALESCE(i.raw_xml, '') <> '') AS has_xml,
+                (COALESCE(i.pdf_base64, '') <> '') AS has_pdf,
+                i.pdf_source, i.xml_filename, i.pdf_filename,
+                i.xml_comparison->>'status' AS xml_comp_status,
+                COALESCE((i.xml_comparison->>'difference_count')::int, 0) AS xml_comp_diffs,
+                COALESCE(NULLIF(i.current_data->>'order_number', ''), NULLIF(i.original_snapshot->>'order_number', '')) AS order_number,
                 i.operation_type, COALESCE(i.doc_category, 'fiscal') AS doc_category, i.supplier_cnpj, i.supplier_name, i.supplier_uf,
                 COALESCE(NULLIF(i.current_data->>'dest_name', ''), NULLIF(i.original_snapshot->>'dest_name', '')) AS dest_name,
                 COALESCE(NULLIF(i.current_data->>'dest_cnpj', ''), NULLIF(i.original_snapshot->>'dest_cnpj', '')) AS dest_cnpj,
@@ -1428,31 +1442,38 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
 
     if (pathname === '/api/invoices/import-xml' && method === 'POST') {
       requireRole(user, ['admin', 'accountant', 'company_user']);
-      const body = await readJson(req);
+      const body = await readJson(req, 40 * 1024 * 1024);
       const companyId = Number(body.company_id);
       await resolveScopedCompanyIds(user, companyId);
 
       const xmlList = Array.isArray(body.xmls) ? body.xmls : body.xml ? [body.xml] : [];
-      if (xmlList.length === 0) {
-        return sendJson(res, 400, { error: 'Envie ao menos um arquivo XML de NF-e.' });
+      const pdfList = Array.isArray(body.pdfs) ? body.pdfs : body.pdf_base64 ? [{ pdf_base64: body.pdf_base64, fileName: body.pdf_filename }] : [];
+      if (xmlList.length === 0 && pdfList.length === 0) {
+        return sendJson(res, 400, { error: 'Envie ao menos um arquivo XML ou PDF de NF-e.' });
       }
 
       const compRes = await query('SELECT * FROM companies WHERE id = $1', [companyId]);
       const company = compRes.rows[0];
       const results = [];
 
-      for (const xmlText of xmlList) {
+      for (const xmlEntry of xmlList) {
         try {
+          const xmlText = typeof xmlEntry === 'string' ? xmlEntry : xmlEntry.xml;
+          const xmlFilename = typeof xmlEntry === 'object' && xmlEntry ? xmlEntry.fileName || null : null;
           const parsed = parseNFeXml(xmlText);
           if (parsed.kind !== 'procNFe') {
-            results.push({ ok: false, error: 'XML é apenas resumo (resNFe) sem itens completos.' });
+            results.push({ ok: false, kind: 'xml', fileName: xmlFilename, error: 'XML é apenas resumo (resNFe) sem itens completos.' });
             continue;
           }
-          if (parsed.dest_cnpj && parsed.dest_cnpj !== company.cnpj && !body.ignore_dest_mismatch) {
+          const isCompanyDest = parsed.dest_cnpj && parsed.dest_cnpj === company.cnpj;
+          const isCompanyEmit = parsed.supplier_cnpj && parsed.supplier_cnpj === company.cnpj;
+          if (!isCompanyDest && !isCompanyEmit && parsed.dest_cnpj && !body.ignore_dest_mismatch) {
             results.push({
               ok: false,
+              kind: 'xml',
+              fileName: xmlFilename,
               access_key: parsed.access_key,
-              error: `CNPJ destinatário do XML (${parsed.dest_cnpj}) difere da empresa selecionada (${company.cnpj}).`,
+              error: `CNPJ do XML (Emitente ${parsed.supplier_cnpj} / Destinatário ${parsed.dest_cnpj}) não pertence à empresa selecionada (${company.cnpj}).`,
             });
             continue;
           }
@@ -1460,20 +1481,49 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
             company,
             parsedNFe: parsed,
             source: 'xml_import',
+            importOrigin: 'Upload Manual no Portal',
+            xmlFilename,
             actor: user,
           });
           results.push({
             ok: true,
+            kind: 'xml',
+            fileName: xmlFilename,
             created: ing.created,
             upgraded: ing.upgraded,
             duplicate: ing.duplicate,
             invoice_id: ing.invoice ? ing.invoice.id : ing.invoiceId,
-            nfe_number: parsed.nfe_number,
+            nfe_number: ing.invoice ? ing.invoice.nfe_number : parsed.nfe_number,
             status: ing.invoice ? ing.invoice.status : ing.status,
             access_key: parsed.access_key,
+            xml_comparison: ing.xml_comparison || null,
           });
         } catch (xmlErr) {
-          results.push({ ok: false, error: xmlErr.message });
+          results.push({ ok: false, kind: 'xml', error: xmlErr.message });
+        }
+      }
+
+      for (const pdfEntry of pdfList) {
+        try {
+          const pdfBase64 = typeof pdfEntry === 'string' ? pdfEntry : pdfEntry.pdf_base64 || pdfEntry.base64;
+          const fileName = typeof pdfEntry === 'object' && pdfEntry ? pdfEntry.fileName || pdfEntry.file_name || null : null;
+          const accessKey = typeof pdfEntry === 'object' && pdfEntry ? pdfEntry.access_key || null : null;
+          const att = await attachPdfToInvoice({
+            company,
+            pdfBase64,
+            fileName,
+            accessKey,
+            actor: user,
+            originLabel: 'Upload Manual no Portal',
+          });
+          results.push({
+            ok: true,
+            kind: 'pdf',
+            fileName,
+            ...att,
+          });
+        } catch (pdfErr) {
+          results.push({ ok: false, kind: 'pdf', error: pdfErr.message });
         }
       }
 
@@ -1513,12 +1563,68 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
         }
       }
 
+      const hasXml = Boolean(invoice.raw_xml && String(invoice.raw_xml).trim());
+      const hasPdf = Boolean(invoice.pdf_base64 && String(invoice.pdf_base64).trim());
+      const safeInvoice = { ...invoice, has_xml: hasXml, has_pdf: hasPdf };
+      delete safeInvoice.pdf_base64;
+
       return sendJson(res, 200, {
-        invoice,
+        invoice: safeInvoice,
         items: itemsRes.rows,
         history: historyRes.rows,
         xml_details: xmlDetails,
       });
+    }
+
+    const invAttachMatch = pathname.match(/^\/api\/invoices\/(\d+)\/attachments$/);
+    if (invAttachMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant', 'company_user']);
+      const invoiceId = Number(invAttachMatch[1]);
+      const body = await readJson(req, 25 * 1024 * 1024);
+      const invRes = await query('SELECT * FROM invoices WHERE id = $1', [invoiceId]);
+      if (invRes.rows.length === 0) return sendJson(res, 404, { error: 'Nota fiscal não encontrada.' });
+      const invoice = invRes.rows[0];
+      await resolveScopedCompanyIds(user, invoice.company_id);
+
+      if (!body.xml && !body.pdf_base64) {
+        return sendJson(res, 400, { error: 'Envie o arquivo XML e/ou PDF para anexar a esta nota.' });
+      }
+
+      const compRes = await query('SELECT * FROM companies WHERE id = $1', [invoice.company_id]);
+      const company = compRes.rows[0];
+      let xmlResult = null;
+      let pdfResult = null;
+
+      if (body.xml) {
+        const parsed = parseNFeXml(String(body.xml));
+        if (cleanDigits(invoice.access_key).length === 44 && parsed.access_key !== cleanDigits(invoice.access_key)) {
+          return sendJson(res, 400, {
+            error: `A chave de acesso do XML (${parsed.access_key}) não corresponde à chave desta NF-e (${invoice.access_key}).`,
+          });
+        }
+        xmlResult = await ingestParsedNFe({
+          company,
+          parsedNFe: parsed,
+          source: 'xml_import',
+          importOrigin: 'Anexo XML no Portal',
+          xmlFilename: body.xml_filename || null,
+          pdfBase64: body.pdf_base64 || null,
+          pdfFilename: body.pdf_filename || null,
+          operationTypeOverride: invoice.operation_type,
+          actor: user,
+        });
+      } else if (body.pdf_base64) {
+        pdfResult = await attachPdfToInvoice({
+          company,
+          pdfBase64: body.pdf_base64,
+          fileName: body.pdf_filename || null,
+          invoiceId: invoice.id,
+          actor: user,
+          originLabel: 'Anexo PDF no Portal',
+        });
+      }
+
+      return sendJson(res, 200, { ok: true, xml_result: xmlResult, pdf_result: pdfResult });
     }
 
     if (pathname === '/api/invoices/revalidate-all' && method === 'POST') {
@@ -1679,21 +1785,32 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
 
       if (user.role === 'company_user' && !['pronta_entrada', 'entrada_realizada'].includes(invoice.status)) {
         return sendJson(res, 403, {
-          error: 'Download bloqueado: esta nota está Em Análise no Fiscal e ainda não foi liberada para entrada.',
+          error: 'Acesso bloqueado: esta nota está Em Análise no Fiscal e ainda não foi liberada.',
         });
       }
 
+      if (!invoice.raw_xml || !String(invoice.raw_xml).trim()) {
+        return sendJson(res, 404, {
+          error: 'XML ainda não importado/armazenado para esta nota fiscal. Sincronize pela pasta do Agente ou anexe o XML.',
+        });
+      }
+
+      const isInline = urlObj.searchParams.get('inline') === '1' || urlObj.searchParams.get('view') === '1';
       await logInvoiceAction({
         invoiceId: invoice.id,
         companyId: invoice.company_id,
         actor: user,
-        action: 'XML_DOWNLOAD',
-        notes: `XML baixado por ${user.name}.`,
+        action: isInline ? 'XML_VIEW' : 'XML_DOWNLOAD',
+        notes: `XML ${isInline ? 'visualizado' : 'baixado'} por ${user.name}.`,
       });
+
+      const outName = invoice.xml_filename
+        ? path.basename(invoice.xml_filename).replace(/[^\w.\-]/g, '_')
+        : `NFe-${invoice.access_key}.xml`;
 
       res.writeHead(200, {
         'Content-Type': 'application/xml; charset=utf-8',
-        'Content-Disposition': `attachment; filename="NFe-${invoice.access_key}.xml"`,
+        'Content-Disposition': `${isInline ? 'inline' : 'attachment'}; filename="${outName}"`,
       });
       return res.end(invoice.raw_xml);
     }
@@ -1708,43 +1825,63 @@ function sanitizeRuleConfig(ruleType, cfg = {}) {
 
       if (user.role === 'company_user' && !['pronta_entrada', 'entrada_realizada'].includes(invoice.status)) {
         return sendJson(res, 403, {
-          error: 'Download bloqueado: esta nota está Em Análise no Fiscal e ainda não foi liberada para entrada.',
+          error: 'Acesso bloqueado: esta nota está Em Análise no Fiscal e ainda não foi liberada.',
         });
       }
 
-      const compRes = await query('SELECT * FROM companies WHERE id = $1', [invoice.company_id]);
-      const itemsRes = await query(
-        'SELECT * FROM invoice_items WHERE invoice_id = $1 ORDER BY item_number ASC',
-        [invoiceId]
-      );
+      const isInline = urlObj.searchParams.get('inline') === '1' || urlObj.searchParams.get('view') === '1';
+      const allowFallback = urlObj.searchParams.get('fallback') === '1';
 
-      let xmlDetails = null;
-      if (invoice.raw_xml) {
-        try {
-          xmlDetails = parseNFeXml(invoice.raw_xml);
-        } catch {
-          xmlDetails = null;
+      let pdfBuffer = null;
+      if (invoice.pdf_base64 && String(invoice.pdf_base64).trim()) {
+        pdfBuffer = Buffer.from(String(invoice.pdf_base64), 'base64');
+      } else if (invoice.operation_type === 'saida' && !allowFallback) {
+        return sendJson(res, 404, {
+          error: 'O PDF gerado pelo ERP (EcoCentauro) ainda não foi importado para esta venda. Sincronize pela pasta do Agente ou anexe o PDF na nota.',
+        });
+      } else {
+        const compRes = await query('SELECT * FROM companies WHERE id = $1', [invoice.company_id]);
+        const itemsRes = await query(
+          'SELECT * FROM invoice_items WHERE invoice_id = $1 ORDER BY item_number ASC',
+          [invoiceId]
+        );
+        let xmlDetails = null;
+        if (invoice.raw_xml) {
+          try {
+            xmlDetails = parseNFeXml(invoice.raw_xml);
+          } catch {
+            xmlDetails = null;
+          }
+        }
+        pdfBuffer = generateDanfePdf({
+          invoice,
+          company: compRes.rows[0],
+          items: itemsRes.rows,
+          xmlDetails,
+        });
+        if (invoice.operation_type !== 'saida' && invoice.raw_xml) {
+          await query(
+            "UPDATE invoices SET pdf_base64 = $1, pdf_source = 'fiscototal_generated', updated_at = NOW() WHERE id = $2 AND pdf_base64 IS NULL",
+            [pdfBuffer.toString('base64'), invoice.id]
+          ).catch(() => {});
         }
       }
-
-      const pdfBuffer = generateDanfePdf({
-        invoice,
-        company: compRes.rows[0],
-        items: itemsRes.rows,
-        xmlDetails,
-      });
 
       await logInvoiceAction({
         invoiceId: invoice.id,
         companyId: invoice.company_id,
         actor: user,
-        action: 'PDF_DOWNLOAD',
-        notes: `PDF DANFE baixado por ${user.name}.`,
+        action: isInline ? 'PDF_VIEW' : 'PDF_DOWNLOAD',
+        notes: `PDF DANFE (${invoice.pdf_source === 'erp_original' ? 'original ERP' : 'armazenado'}) ${isInline ? 'visualizado' : 'baixado'} por ${user.name}.`,
       });
+
+      const outName = invoice.pdf_filename
+        ? path.basename(invoice.pdf_filename).replace(/[^\w.\-]/g, '_')
+        : `DANFE-${invoice.nfe_number}-${invoice.access_key}.pdf`;
 
       res.writeHead(200, {
         'Content-Type': 'application/pdf',
-        'Content-Disposition': `attachment; filename="DANFE-${invoice.nfe_number}-${invoice.access_key}.pdf"`,
+        'Content-Disposition': `${isInline ? 'inline' : 'attachment'}; filename="${outName}"`,
         'Content-Length': pdfBuffer.length,
       });
       return res.end(pdfBuffer);

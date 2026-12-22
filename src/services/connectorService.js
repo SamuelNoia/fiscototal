@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const { query, withTransaction } = require('../db/pool');
 const { parseNFeXml } = require('../utils/xmlParser');
 const { cleanDigits, encryptBuffer, decryptBuffer } = require('../utils/crypto');
-const { ingestParsedNFe } = require('./invoiceService');
+const { ingestParsedNFe, attachPdfToInvoice } = require('./invoiceService');
 
 const LATEST_AGENT_VERSION = process.env.LATEST_AGENT_VERSION || '1.1.0';
 const AGENT_DOWNLOAD_URL =
@@ -79,6 +79,7 @@ function sanitizeConnector(c) {
     queue_pending: c.queue_pending || 0,
     db_config: {
       xml_path: cfg.xml_path || '',
+      pdf_path: cfg.pdf_path || '',
       db_host: cfg.db_host || '127.0.0.1',
       db_port: cfg.db_port || (c.erp_type === 'eptus_mysql' ? 3306 : 3050),
       db_database: cfg.db_database || '',
@@ -100,6 +101,7 @@ function buildRemoteConfigForAgent(c) {
   return {
     erp_type: c.erp_type,
     xml_path: cfg.xml_path || '',
+    pdf_path: cfg.pdf_path || '',
     db_host: cfg.db_host || '127.0.0.1',
     db_port: Number(cfg.db_port || (c.erp_type === 'eptus_mysql' ? 3306 : 3050)),
     db_database: cfg.db_database || '',
@@ -358,31 +360,69 @@ function normalizePreTreatedInvoice(inv, company) {
   };
 }
 
-async function ingestConnectorInvoices({ connector, company, xmls = [], invoices = [] }) {
+async function ingestConnectorInvoices({ connector, company, xmls = [], pdfs = [], invoices = [] }) {
   const actor = { id: null, name: `Conector: ${connector.name}`, role: 'system' };
+  const originLabel = `Agente Local (${connector.name})`;
   const results = [];
 
-  for (const xmlText of xmls) {
+  for (const xmlEntry of xmls) {
     try {
+      const xmlText = typeof xmlEntry === 'string' ? xmlEntry : xmlEntry.xml;
+      const xmlFilename = typeof xmlEntry === 'object' && xmlEntry ? xmlEntry.fileName || null : null;
       const parsed = parseNFeXml(xmlText);
-      const r = await ingestParsedNFe({ company, parsedNFe: parsed, source: 'xml_import', actor });
-      results.push({ ok: true, access_key: parsed.access_key, ...r });
+      const r = await ingestParsedNFe({
+        company,
+        parsedNFe: parsed,
+        source: 'agent_folder',
+        importOrigin: originLabel,
+        xmlFilename,
+        actor,
+      });
+      results.push({ ok: true, kind: 'xml', access_key: parsed.access_key, ...r });
     } catch (err) {
-      results.push({ ok: false, error: err.message });
+      results.push({ ok: false, kind: 'xml', error: err.message });
     }
   }
 
   for (const inv of invoices) {
     try {
       const parsed = inv.raw_xml ? parseNFeXml(inv.raw_xml) : normalizePreTreatedInvoice(inv, company);
-      const r = await ingestParsedNFe({ company, parsedNFe: parsed, source: 'xml_import', actor });
-      results.push({ ok: true, access_key: parsed.access_key, ...r });
+      const r = await ingestParsedNFe({
+        company,
+        parsedNFe: parsed,
+        source: inv.raw_xml ? 'agent_folder' : 'erp_sql',
+        importOrigin: inv.raw_xml ? originLabel : `SQL ERP (${connector.name})`,
+        pdfBase64: inv.pdf_base64 || null,
+        pdfFilename: inv.pdf_filename || null,
+        isSqlSale: !inv.raw_xml && (parsed.tp_nf === '1' || inv.operation_type === 'saida'),
+        actor,
+      });
+      results.push({ ok: true, kind: 'invoice', access_key: parsed.access_key, ...r });
     } catch (err) {
-      results.push({ ok: false, access_key: inv.access_key, error: err.message });
+      results.push({ ok: false, kind: 'invoice', access_key: inv.access_key, error: err.message });
     }
   }
 
-  const createdCount = results.filter((r) => r.ok && r.created).length;
+  for (const pdfEntry of pdfs) {
+    try {
+      const pdfBase64 = typeof pdfEntry === 'string' ? pdfEntry : pdfEntry.pdf_base64 || pdfEntry.base64;
+      const fileName = typeof pdfEntry === 'object' && pdfEntry ? pdfEntry.fileName || pdfEntry.file_name || null : null;
+      const accessKey = typeof pdfEntry === 'object' && pdfEntry ? pdfEntry.access_key || null : null;
+      const r = await attachPdfToInvoice({
+        company,
+        pdfBase64,
+        fileName,
+        accessKey,
+        actor,
+        originLabel,
+      });
+      results.push({ ok: true, kind: 'pdf', ...r });
+    } catch (err) {
+      results.push({ ok: false, kind: 'pdf', error: err.message });
+    }
+  }
+
+  const createdCount = results.filter((r) => r.ok && (r.created || r.upgraded || r.attached || r.queued_pending)).length;
   const dupCount = results.filter((r) => r.ok && r.duplicate).length;
   const errCount = results.filter((r) => !r.ok).length;
 
@@ -395,8 +435,8 @@ async function ingestConnectorInvoices({ connector, company, xmls = [], invoices
     companyId: company.id,
     level: errCount > 0 ? 'warning' : 'info',
     eventType: 'INVOICES_SYNCED',
-    message: `Sincronização de NF-es: ${createdCount} nova(s), ${dupCount} já existente(s), ${errCount} erro(s).`,
-    details: { createdCount, dupCount, errCount },
+    message: `Sincronização de NF-es/PDFs: ${createdCount} processada(s)/anexada(s), ${dupCount} já existente(s), ${errCount} erro(s).`,
+    details: { createdCount, dupCount, errCount, xmlCount: xmls.length, pdfCount: pdfs.length },
   });
 
   return { results, createdCount, dupCount, errCount };
@@ -511,6 +551,7 @@ async function updateConnectorDbConfig({ companyId, connectorId, erp_type, dbCon
   const prevCfg = curRes.rows[0].db_config || {};
   const nextCfg = {
     xml_path: dbConfig.xml_path !== undefined ? String(dbConfig.xml_path).trim() : prevCfg.xml_path || '',
+    pdf_path: dbConfig.pdf_path !== undefined ? String(dbConfig.pdf_path).trim() : prevCfg.pdf_path || '',
     db_host: dbConfig.db_host !== undefined ? String(dbConfig.db_host).trim() : prevCfg.db_host || '127.0.0.1',
     db_port: dbConfig.db_port !== undefined ? Number(dbConfig.db_port) : prevCfg.db_port || 3050,
     db_database: dbConfig.db_database !== undefined ? String(dbConfig.db_database).trim() : prevCfg.db_database || '',
@@ -684,25 +725,44 @@ async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, row
           : `${docCategory === 'cupom' ? 'CUP' : 'ERP'}${operationType === 'saida' ? 'S' : 'E'}${dateTag}${docNum.replace(/\W/g, '')}`.slice(0, 44).padEnd(16, '0');
 
       if (!grouped.has(syntheticKey)) {
+        const rawSeries = String(pickField(r, ['series', 'serie', 'serienfe', 'sr'], '1')).trim();
+        const orderNum = String(pickField(r, ['pedido', 'order_number', 'cod_pedido'], '')).trim();
         grouped.set(syntheticKey, {
           rawXml,
           accessKey: syntheticKey,
           nfeNumber: docNum.slice(0, 20),
+          series: rawSeries.slice(0, 10) || '1',
+          orderNumber: orderNum,
           issuedAt,
           partyCnpj: cleanDigits(pickField(r, ['cnpj', 'supplier_cnpj', 'dest_cnpj', 'cpf_cnpj'], company.cnpj || '00000000000000')),
           partyName: String(pickField(r, ['supplier_name', 'dest_name', 'fornecedor', 'cliente', 'razao_social', 'nome'], docCategory === 'cupom' ? 'Consumidor / Cupom' : 'Parceiro ERP')).slice(0, 200),
-          partyUf: String(pickField(r, ['uf', 'supplier_uf', 'dest_uf'], company.uf || 'SP')).slice(0, 2),
+          partyIe: String(pickField(r, ['ie_cliente', 'ie_fornecedor', 'ie', 'rgie', 'dest_ie', 'supplier_ie'], '')).trim().slice(0, 30),
+          partyUf: String(pickField(r, ['uf', 'supplier_uf', 'dest_uf'], company.uf || 'SP')).trim().slice(0, 2),
+          headerProducts: pickField(r, ['vl_produtos_nf', 'total_products'], null),
+          headerFreight: pickField(r, ['vl_frete_nf', 'total_freight'], null),
+          headerInsurance: pickField(r, ['vl_seguro_nf', 'total_insurance'], null),
+          headerOther: pickField(r, ['vl_despesas_nf', 'total_other'], null),
+          headerDiscount: pickField(r, ['vl_desconto_nf', 'total_discount'], null),
+          headerTotal: pickField(r, ['vl_total_nf', 'valortotalnota'], null),
           items: [],
         });
       }
 
       const doc = grouped.get(syntheticKey);
       const qty = parseBrNumber(pickField(r, ['quantity', 'quantidade', 'qtd_item', 'qtde', 'qtd'], 1), 1);
-      const totalVal = parseBrNumber(pickField(r, ['total_value', 'vl_total', 'valor_total', 'vltotal', 'valor', 'total'], 0));
-      const unitVal = parseBrNumber(pickField(r, ['unit_value', 'vl_unitario', 'valor_unitario', 'vlunit'], qty > 0 ? totalVal / qty : totalVal));
+      const netVal = parseBrNumber(pickField(r, ['total_value', 'vl_total', 'valor_total', 'vltotal', 'valor', 'total'], 0));
+      const discountVal = parseBrNumber(pickField(r, ['discount_value', 'vl_desconto', 'desconto'], 0));
+      const rawGrossItem = pickField(r, ['vl_bruto_item', 'gross_value', 'valor_bruto_item'], null);
+      const grossVal = rawGrossItem !== null && rawGrossItem !== ''
+        ? parseBrNumber(rawGrossItem, netVal + discountVal)
+        : (discountVal > 0 ? Number((netVal + discountVal).toFixed(2)) : netVal);
+      const unitVal = parseBrNumber(
+        pickField(r, ['unit_value', 'vl_unitario', 'valor_unitario', 'vlunit'], qty > 0 ? grossVal / qty : grossVal)
+      );
+      const explicitItemNum = Number(pickField(r, ['num_item', 'item_number', 'nitem'], 0));
 
       doc.items.push({
-        item_number: doc.items.length + 1,
+        item_number: explicitItemNum > 0 ? explicitItemNum : doc.items.length + 1,
         product_code: String(pickField(r, ['product_code', 'erp_code', 'cod_produto', 'codigo', 'produto'], '')).slice(0, 80),
         ean_gtin: String(pickField(r, ['ean_gtin', 'ean', 'codbarras', 'codigobarra', 'cod_barras', 'gtin'], 'SEM GTIN')).slice(0, 30),
         description: String(pickField(r, ['description', 'descricao', 'desc_produto', 'produto_nome'], `Item ${docNum}`)).slice(0, 255),
@@ -712,11 +772,16 @@ async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, row
         unit: String(pickField(r, ['unit', 'unidade', 'und', 'un'], 'UN')).slice(0, 12),
         quantity: qty,
         unit_value: unitVal,
-        total_value: totalVal,
-        discount_value: parseBrNumber(pickField(r, ['discount_value', 'vl_desconto', 'desconto'], 0)),
+        total_value: grossVal,
+        gross_value: grossVal,
+        net_value: netVal,
+        discount_value: discountVal,
+        freight_value: parseBrNumber(pickField(r, ['vl_frete_item', 'freight_value'], 0)),
+        icms_bc: parseBrNumber(pickField(r, ['bc_icms', 'icms_bc'], 0)),
+        icms_rate: parseBrNumber(pickField(r, ['aliq_icms', 'icms_rate'], 0)),
         icms_value: parseBrNumber(pickField(r, ['icms_value', 'vl_icms', 'icms', 'vlicms'], 0)),
-        icms_st_bc: parseBrNumber(pickField(r, ['icms_st_bc', 'vl_bc_st', 'bc_st'], 0)),
-        icms_st_rate: parseBrNumber(pickField(r, ['icms_st_rate', 'aliq_st'], 0)),
+        icms_st_bc: parseBrNumber(pickField(r, ['icms_st_bc', 'vl_bc_st', 'bc_icms_st', 'bc_st'], 0)),
+        icms_st_rate: parseBrNumber(pickField(r, ['icms_st_rate', 'aliq_icms_st', 'aliq_st'], 0)),
         icms_st_value: parseBrNumber(pickField(r, ['icms_st_value', 'vl_icms_st', 'icms_st', 'vlst'], 0)),
         ipi_value: parseBrNumber(pickField(r, ['ipi_value', 'vl_ipi', 'ipi'], 0)),
         pis_value: parseBrNumber(pickField(r, ['pis_value', 'vl_pis', 'pis'], 0)),
@@ -726,6 +791,7 @@ async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, row
         ibscbs_bc: parseBrNumber(pickField(r, ['ibscbs_bc', 'vl_bc_ibscbs'], 0)),
         ibs_value: parseBrNumber(pickField(r, ['ibs_value', 'vl_ibs', 'ibs'], 0)),
         cbs_value: parseBrNumber(pickField(r, ['cbs_value', 'vl_cbs', 'cbs'], 0)),
+        is_value: parseBrNumber(pickField(r, ['is_value', 'vl_is', 'is'], 0)),
       });
     }
 
@@ -736,25 +802,39 @@ async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, row
           await ingestParsedNFe({
             company,
             parsedNFe: parsed,
-            source: 'xml_import',
+            source: 'erp_sql',
+            importOrigin: `SQL ERP (${queryRole})`,
             actor,
             docCategory,
             operationTypeOverride: operationType,
           });
         } else {
-          const sumVal = doc.items.reduce((a, it) => a + it.total_value, 0);
-          const sumIcms = doc.items.reduce((a, it) => a + it.icms_value, 0);
-          const sumSt = doc.items.reduce((a, it) => a + it.icms_st_value, 0);
-          const sumIpi = doc.items.reduce((a, it) => a + it.ipi_value, 0);
-          const sumPis = doc.items.reduce((a, it) => a + it.pis_value, 0);
-          const sumCof = doc.items.reduce((a, it) => a + it.cofins_value, 0);
-          const sumIbs = doc.items.reduce((a, it) => a + it.ibs_value, 0);
-          const sumCbs = doc.items.reduce((a, it) => a + it.cbs_value, 0);
+          const sumGross = Number(doc.items.reduce((a, it) => a + it.total_value, 0).toFixed(2));
+          const sumDisc = Number(doc.items.reduce((a, it) => a + it.discount_value, 0).toFixed(2));
+          const sumFreight = Number(doc.items.reduce((a, it) => a + (it.freight_value || 0), 0).toFixed(2));
+          const sumIcms = Number(doc.items.reduce((a, it) => a + it.icms_value, 0).toFixed(2));
+          const sumSt = Number(doc.items.reduce((a, it) => a + it.icms_st_value, 0).toFixed(2));
+          const sumIpi = Number(doc.items.reduce((a, it) => a + it.ipi_value, 0).toFixed(2));
+          const sumPis = Number(doc.items.reduce((a, it) => a + it.pis_value, 0).toFixed(2));
+          const sumCof = Number(doc.items.reduce((a, it) => a + it.cofins_value, 0).toFixed(2));
+          const sumIbs = Number(doc.items.reduce((a, it) => a + it.ibs_value, 0).toFixed(2));
+          const sumCbs = Number(doc.items.reduce((a, it) => a + it.cbs_value, 0).toFixed(2));
+          const sumIs = Number(doc.items.reduce((a, it) => a + (it.is_value || 0), 0).toFixed(2));
+
+          const totProducts = doc.headerProducts !== null ? parseBrNumber(doc.headerProducts, sumGross) : sumGross;
+          const totDiscount = doc.headerDiscount !== null ? parseBrNumber(doc.headerDiscount, sumDisc) : sumDisc;
+          const totFreight = doc.headerFreight !== null ? parseBrNumber(doc.headerFreight, sumFreight) : sumFreight;
+          const totInsurance = doc.headerInsurance !== null ? parseBrNumber(doc.headerInsurance, 0) : 0;
+          const totOther = doc.headerOther !== null ? parseBrNumber(doc.headerOther, 0) : 0;
+          const computedVnf = Number((totProducts + totFreight + totInsurance + totOther + sumSt + sumIpi - totDiscount).toFixed(2));
+          const totValue = doc.headerTotal !== null ? parseBrNumber(doc.headerTotal, computedVnf) : computedVnf;
+
           const parsedLike = {
             kind: 'procNFe',
             access_key: doc.accessKey,
             nfe_number: doc.nfeNumber,
-            series: '1',
+            series: doc.series || '1',
+            order_number: doc.orderNumber || '',
             model: docCategory === 'cupom' ? '65' : '55',
             tp_nf: operationType === 'saida' ? '1' : '0',
             doc_category: docCategory,
@@ -762,14 +842,18 @@ async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, row
             nature_op: docCategory === 'cupom' ? (operationType === 'saida' ? 'VENDA_CUPOM' : 'COMPRA_CUPOM') : (operationType === 'saida' ? 'VENDA' : 'COMPRA'),
             supplier_cnpj: operationType === 'saida' ? (company.cnpj || '00000000000000') : doc.partyCnpj,
             supplier_name: operationType === 'saida' ? (company.razao_social || 'Empresa') : doc.partyName,
-            supplier_ie: '',
-            supplier_uf: doc.partyUf,
+            supplier_ie: operationType === 'saida' ? (company.ie || '') : doc.partyIe,
+            supplier_uf: operationType === 'saida' ? (company.uf || 'PA') : doc.partyUf,
             dest_cnpj: operationType === 'saida' ? doc.partyCnpj : (company.cnpj || '00000000000000'),
             dest_name: operationType === 'saida' ? doc.partyName : (company.razao_social || 'Empresa'),
+            dest_ie: operationType === 'saida' ? doc.partyIe : (company.ie || ''),
+            dest_uf: operationType === 'saida' ? doc.partyUf : (company.uf || 'PA'),
             totals: {
-              total_products: sumVal,
-              total_freight: 0,
-              total_discount: 0,
+              total_products: totProducts,
+              total_freight: totFreight,
+              total_insurance: totInsurance,
+              total_other: totOther,
+              total_discount: totDiscount,
               total_icms: sumIcms,
               total_icms_st: sumSt,
               total_ipi: sumIpi,
@@ -777,8 +861,8 @@ async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, row
               total_cofins: sumCof,
               total_ibs: sumIbs,
               total_cbs: sumCbs,
-              total_is: 0,
-              total_value: sumVal + sumSt + sumIpi,
+              total_is: sumIs,
+              total_value: totValue,
             },
             items: doc.items,
             raw_xml: '',
@@ -786,10 +870,12 @@ async function ingestRoleRowsIntoCoreTables({ connector, company, queryRole, row
           await ingestParsedNFe({
             company,
             parsedNFe: parsedLike,
-            source: 'xml_import',
+            source: 'erp_sql',
+            importOrigin: `SQL ERP (${connector.name || 'EcoCentauro'})`,
             actor,
             docCategory,
             operationTypeOverride: operationType,
+            isSqlSale: operationType === 'saida',
           });
         }
       } catch {

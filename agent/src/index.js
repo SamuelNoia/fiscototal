@@ -24,6 +24,15 @@ function applyRemoteConfig(config, rc, configPath) {
       changed = true;
     }
   }
+  if (rc.pdf_path !== undefined) {
+    config.pdfFolder = config.pdfFolder || { enabled: Boolean(rc.pdf_path) };
+    const nextPdfEnabled = Boolean(rc.pdf_path);
+    if (config.pdfFolder.path !== rc.pdf_path || config.pdfFolder.enabled !== nextPdfEnabled) {
+      config.pdfFolder.path = rc.pdf_path;
+      config.pdfFolder.enabled = nextPdfEnabled;
+      changed = true;
+    }
+  }
   if (rc.db_database || rc.db_host || rc.db_user || rc.db_password || rc.products_query || rc.invoices_query) {
     const targetKey = config.erpType === 'eptus_mysql' ? 'mysql' : 'firebird';
     config[targetKey] = config[targetKey] || {};
@@ -449,17 +458,23 @@ async function runSyncCycle(config, store, status = {}, configPath = null) {
     const batch = store.getPendingBatch(20);
     if (batch.length > 0) {
       const xmlRows = batch.filter((r) => r.payload_type === 'xml');
+      const pdfRows = batch.filter((r) => r.payload_type === 'pdf');
       const invRows = batch.filter((r) => r.payload_type === 'invoice');
       const prodRows = batch.filter((r) => r.payload_type === 'products');
 
-      if (xmlRows.length > 0 || invRows.length > 0) {
+      if (xmlRows.length > 0 || pdfRows.length > 0 || invRows.length > 0) {
         await postJson(config, '/api/connector/push-invoices', {
-          xmls: xmlRows.map((r) => r.payload.xml),
+          xmls: xmlRows.map((r) => ({ xml: r.payload.xml, fileName: r.payload.fileName })),
+          pdfs: pdfRows.map((r) => r.payload),
           invoices: invRows.map((r) => r.payload),
         });
-        store.markSent([...xmlRows.map((r) => r.id), ...invRows.map((r) => r.id)]);
-        store.log('info', `Enviadas ${xmlRows.length + invRows.length} NF-e(s) para o FiscoTotal.`);
-        console.log(`[AGENTE] Enviadas ${xmlRows.length + invRows.length} NF-e(s) da fila ${store.mode}.`);
+        store.markSent([
+          ...xmlRows.map((r) => r.id),
+          ...pdfRows.map((r) => r.id),
+          ...invRows.map((r) => r.id),
+        ]);
+        store.log('info', `Enviados ${xmlRows.length} XML(s), ${pdfRows.length} PDF(s) e ${invRows.length} NF-e(s) para o FiscoTotal.`);
+        console.log(`[AGENTE] Enviados ${xmlRows.length} XML(s), ${pdfRows.length} PDF(s) e ${invRows.length} NF-e(s) da fila ${store.mode}.`);
       }
 
       for (const pr of prodRows) {

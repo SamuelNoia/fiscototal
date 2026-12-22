@@ -96,7 +96,10 @@ CREATE TABLE IF NOT EXISTS invoices (
   model VARCHAR(4) NOT NULL DEFAULT '55',
   issued_at TIMESTAMPTZ NOT NULL,
   received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  source VARCHAR(20) NOT NULL DEFAULT 'xml_import' CHECK (source IN ('sefaz', 'xml_import', 'simulator')),
+  source VARCHAR(30) NOT NULL DEFAULT 'xml_import' CHECK (
+    source IN ('sefaz', 'xml_import', 'erp_sql', 'agent_folder', 'simulator')
+  ),
+  import_origin VARCHAR(120),
   nsu VARCHAR(15),
   supplier_cnpj VARCHAR(14) NOT NULL,
   supplier_name VARCHAR(200) NOT NULL,
@@ -121,7 +124,13 @@ CREATE TABLE IF NOT EXISTS invoices (
   ),
   original_snapshot JSONB NOT NULL,
   current_data JSONB NOT NULL,
-  raw_xml TEXT NOT NULL,
+  raw_xml TEXT NOT NULL DEFAULT '',
+  xml_filename VARCHAR(255),
+  pdf_base64 TEXT,
+  pdf_source VARCHAR(30),
+  pdf_filename VARCHAR(255),
+  sql_snapshot JSONB,
+  xml_comparison JSONB,
   divergences JSONB NOT NULL DEFAULT '[]'::jsonb,
   divergence_count INTEGER NOT NULL DEFAULT 0,
   fiscal_notes TEXT,
@@ -392,6 +401,30 @@ ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS last_error TEXT;
 ALTER TABLE connector_saved_queries ADD COLUMN IF NOT EXISTS query_role VARCHAR(30) NOT NULL DEFAULT 'custom';
 ALTER TABLE business_rules ADD COLUMN IF NOT EXISTS applies_to VARCHAR(10) NOT NULL DEFAULT 'all';
 ALTER TABLE invoices ADD COLUMN IF NOT EXISTS doc_category VARCHAR(20) NOT NULL DEFAULT 'fiscal';
+ALTER TABLE invoices ALTER COLUMN source TYPE VARCHAR(30);
+ALTER TABLE invoices DROP CONSTRAINT IF EXISTS invoices_source_check;
+ALTER TABLE invoices ADD CONSTRAINT invoices_source_check CHECK (
+  source IN ('sefaz', 'xml_import', 'erp_sql', 'agent_folder', 'simulator')
+);
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS import_origin VARCHAR(120);
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS xml_filename VARCHAR(255);
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS pdf_base64 TEXT;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS pdf_source VARCHAR(30);
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS pdf_filename VARCHAR(255);
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS sql_snapshot JSONB;
+ALTER TABLE invoices ADD COLUMN IF NOT EXISTS xml_comparison JSONB;
+
+CREATE TABLE IF NOT EXISTS pending_invoice_pdfs (
+  id SERIAL PRIMARY KEY,
+  company_id INTEGER NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  access_key VARCHAR(44) NOT NULL,
+  pdf_base64 TEXT NOT NULL,
+  pdf_filename VARCHAR(255),
+  origin_label VARCHAR(120),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (company_id, access_key)
+);
 ALTER TABLE company_erp_products ADD COLUMN IF NOT EXISTS cost_price NUMERIC(14, 4) NOT NULL DEFAULT 0;
 ALTER TABLE company_erp_products ADD COLUMN IF NOT EXISTS stock_qty NUMERIC(14, 4) NOT NULL DEFAULT 0;
 ALTER TABLE company_erp_products ADD COLUMN IF NOT EXISTS active_flag VARCHAR(10) DEFAULT 'S';

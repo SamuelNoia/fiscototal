@@ -4,8 +4,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-function listXmlFilesRecursive(rootDir, maxDepth = 8, maxScan = 25000) {
+function listFilesByExtRecursive(rootDir, ext = '.xml', maxDepth = 8, maxScan = 25000) {
   const results = [];
+  const targetExt = String(ext || '.xml').toLowerCase();
 
   function walk(currentDir, depth) {
     if (depth > maxDepth || results.length >= maxScan) return;
@@ -23,7 +24,7 @@ function listXmlFilesRecursive(rootDir, maxDepth = 8, maxScan = 25000) {
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
         walk(fullPath, depth + 1);
-      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.xml')) {
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith(targetExt)) {
         results.push(fullPath);
       }
     }
@@ -31,6 +32,14 @@ function listXmlFilesRecursive(rootDir, maxDepth = 8, maxScan = 25000) {
 
   walk(rootDir, 0);
   return results;
+}
+
+function listXmlFilesRecursive(rootDir, maxDepth = 8, maxScan = 25000) {
+  return listFilesByExtRecursive(rootDir, '.xml', maxDepth, maxScan);
+}
+
+function listPdfFilesRecursive(rootDir, maxDepth = 8, maxScan = 25000) {
+  return listFilesByExtRecursive(rootDir, '.pdf', maxDepth, maxScan);
 }
 
 function collectXmlFolder(config, store) {
@@ -80,6 +89,97 @@ function collectXmlFolder(config, store) {
       store.setState(`xml_seen_${hash}`, new Date().toISOString());
       store.setState(pathKey, statSig);
       queued += 1;
+    }
+  }
+  return queued;
+}
+
+function detectAccessKeyNearPdf(fullPath) {
+  const baseName = path.basename(fullPath);
+  const keyInName = baseName.match(/(\d{44})/);
+  if (keyInName) return keyInName[1];
+
+  // Check if a sibling .xml file with the same base name exists in the same folder
+  const stem = fullPath.slice(0, -path.extname(fullPath).length);
+  for (const suffix of ['.xml', '-nfe.xml', '-procNFe.xml']) {
+    const siblingXml = `${stem}${suffix}`;
+    if (fs.existsSync(siblingXml)) {
+      try {
+        const xml = fs.readFileSync(siblingXml, 'utf8');
+        const m = xml.match(/<chNFe>(\d{44})<\/chNFe>|Id=["']NFe(\d{44})["']/i);
+        if (m) return m[1] || m[2] || null;
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return null;
+}
+
+function collectPdfFolder(config, store) {
+  const candidateFolders = [];
+  if (config.pdfFolder && config.pdfFolder.enabled !== false && config.pdfFolder.path) {
+    candidateFolders.push(config.pdfFolder.path);
+  }
+  if (config.xmlFolder && config.xmlFolder.enabled && config.xmlFolder.path) {
+    const normXml = path.resolve(config.xmlFolder.path).toLowerCase();
+    if (!candidateFolders.some((f) => path.resolve(f).toLowerCase() === normXml)) {
+      candidateFolders.push(config.xmlFolder.path);
+    }
+  }
+
+  let queued = 0;
+  const maxPerCycle = Number((config.pdfFolder && config.pdfFolder.maxPerCycle) || (config.xmlFolder && config.xmlFolder.maxPerCycle) || 50);
+
+  for (const folder of candidateFolders) {
+    if (!folder || !fs.existsSync(folder)) continue;
+    const files = listPdfFilesRecursive(folder);
+
+    for (const fullPath of files) {
+      if (queued >= maxPerCycle) break;
+
+      let stat;
+      try {
+        stat = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || stat.size < 16 || stat.size > 15 * 1024 * 1024) continue;
+
+      const pathKey = `pdf_fstat_${crypto.createHash('sha1').update(fullPath.toLowerCase()).digest('hex')}`;
+      const statSig = `${stat.size}:${Math.floor(stat.mtimeMs)}`;
+      if (store.getState(pathKey) === statSig) continue;
+
+      let buf;
+      try {
+        buf = fs.readFileSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (buf.slice(0, 4).toString('latin1') !== '%PDF') {
+        store.setState(pathKey, statSig);
+        continue;
+      }
+
+      const hash = crypto.createHash('sha256').update(buf).digest('hex');
+      if (store.getState(`pdf_seen_${hash}`)) {
+        store.setState(pathKey, statSig);
+        continue;
+      }
+
+      const relName = path.relative(folder, fullPath) || path.basename(fullPath);
+      const accessKey = detectAccessKeyNearPdf(fullPath);
+      if (
+        store.enqueue('pdf', `pdf_${hash}`, {
+          pdf_base64: buf.toString('base64'),
+          fileName: relName,
+          access_key: accessKey,
+        })
+      ) {
+        store.setState(`pdf_seen_${hash}`, new Date().toISOString());
+        store.setState(pathKey, statSig);
+        queued += 1;
+      }
     }
   }
   return queued;
@@ -200,6 +300,7 @@ async function collectMysql(config, store) {
 async function collectFromErp(config, store) {
   let totalQueued = 0;
   totalQueued += collectXmlFolder(config, store);
+  totalQueued += collectPdfFolder(config, store);
 
   if (config.erpType === 'ecocentauro_firebird' && config.firebird && config.firebird.productsQuery) {
     totalQueued += await collectFirebird(config, store);
@@ -329,7 +430,9 @@ async function executeReadOnlySql(config, sqlText) {
 
 module.exports = {
   listXmlFilesRecursive,
+  listPdfFilesRecursive,
   collectXmlFolder,
+  collectPdfFolder,
   collectFromErp,
   discoverDatabaseTables,
   executeReadOnlySql,

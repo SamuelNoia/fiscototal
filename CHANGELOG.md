@@ -7,11 +7,15 @@ Por padrão, `image: ghcr.io/samuelnoia/fiscototal:latest` sempre usa a versão 
 ```yaml
 services:
   app:
-    image: ghcr.io/samuelnoia/fiscototal:1.6.1
+    image: ghcr.io/samuelnoia/fiscototal:1.6.2
 ```
 E execute `docker compose pull && docker compose up -d`.
 
 ---
+
+## [1.6.2] - 2026-12-22
+### Adicionado & Corrigido
+- **Conferência Venda SQL x XML & Coleta de PDFs**: incluídos os módulos de comparação `compareSaleSqlWithXml`, extrator de chave em PDFs (`extractAccessKeyFromPdfBuffer`, `collectPdfFolder`) e atualizações do agente/banco (`db/init.sql`, `invoiceService.js`, `connectorService.js`, `backupService.js`, `api.js`, `app.js`).
 
 ## [1.6.1] - 2026-12-22
 ### Corrigido

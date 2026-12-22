@@ -479,7 +479,11 @@ async function renderDashboard() {
                 <tr>
                   <td>
                     <strong>#${esc(inv.nfe_number)}</strong> <span class="muted-sm">S.${esc(inv.series)}</span>
-                    <div><span class="badge ${isSaida ? 'badge-em_analise' : 'badge-neutral'}" style="font-size:10px">${opBadgeLabel}</span></div>
+                    ${inv.order_number ? `<span class="mono muted-sm"> | Ped: ${esc(inv.order_number)}</span>` : ''}
+                    <div class="row-gap" style="gap:4px;margin-top:2px;flex-wrap:wrap">
+                      <span class="badge ${isSaida ? 'badge-em_analise' : 'badge-neutral'}" style="font-size:10px">${opBadgeLabel}</span>
+                      ${renderInvoiceOriginAndFilesBadges(inv)}
+                    </div>
                     <div class="mono muted-sm" title="${esc(inv.access_key)}">${esc(inv.access_key.slice(0, 12))}...${esc(inv.access_key.slice(-6))}</div>
                   </td>
                   <td>${fmtDate(inv.issued_at)}</td>
@@ -506,8 +510,18 @@ async function renderDashboard() {
                       <button class="btn btn-outline btn-sm" data-open-inv="${inv.id}">Detalhes</button>
                       ${
                         canDownload
-                          ? `<a class="btn btn-outline btn-sm" href="/api/invoices/${inv.id}/xml" target="_blank">XML</a>
-                             <a class="btn btn-outline btn-sm" href="/api/invoices/${inv.id}/pdf" target="_blank">PDF</a>`
+                          ? `${
+                              inv.has_xml !== false
+                                ? `<button type="button" class="btn btn-outline btn-sm" data-preview-doc="${inv.id}" data-doc-kind="xml" data-nfe-num="${esc(inv.nfe_number)}" title="Visualizar XML">Ver XML</button>
+                                   <a class="btn btn-outline btn-sm" href="/api/invoices/${inv.id}/xml" target="_blank" title="Baixar XML">XML ↓</a>`
+                                : `<span class="badge badge-neutral" title="XML ainda não anexado">Sem XML</span>`
+                            }
+                            ${
+                              inv.has_pdf || (!isSaida && inv.has_xml !== false)
+                                ? `<button type="button" class="btn btn-outline btn-sm" data-preview-doc="${inv.id}" data-doc-kind="pdf" data-nfe-num="${esc(inv.nfe_number)}" title="Visualizar PDF">Ver PDF</button>
+                                   <a class="btn btn-outline btn-sm" href="/api/invoices/${inv.id}/pdf" target="_blank" title="Baixar PDF">PDF ↓</a>`
+                                : `<span class="badge badge-neutral" title="Aguardando PDF gerado pelo ERP">Sem PDF</span>`
+                            }`
                           : `<span class="muted-sm" title="Aguardando liberação do fiscal">Bloqueado (Fiscal)</span>`
                       }
                       ${
@@ -540,6 +554,15 @@ async function renderDashboard() {
 
     wrap.querySelectorAll('[data-open-inv]').forEach((b) => {
       b.addEventListener('click', () => openInvoiceModal(Number(b.dataset.openInv)));
+    });
+    wrap.querySelectorAll('[data-preview-doc]').forEach((b) => {
+      b.addEventListener('click', () =>
+        openDocumentPreviewModal({
+          invoiceId: Number(b.dataset.previewDoc),
+          nfeNumber: b.dataset.nfeNum || '',
+          kind: b.dataset.docKind || 'pdf',
+        })
+      );
     });
     wrap.querySelectorAll('[data-enter-inv]').forEach((b) => {
       b.addEventListener('click', () => handleEnterErp(Number(b.dataset.enterInv)));
@@ -1087,6 +1110,155 @@ function fmtModFreteLabel(mod) {
   return m[String(mod)] || String(mod || '-');
 }
 
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const str = String(reader.result || '');
+      resolve(str.replace(/^data:[^;]+;base64,/, ''));
+    };
+    reader.onerror = () => reject(new Error(`Falha ao ler arquivo ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function splitSelectedXmlAndPdfFiles(fileList) {
+  const xmls = [];
+  const pdfs = [];
+  for (const f of Array.from(fileList || [])) {
+    const lower = (f.name || '').toLowerCase();
+    if (lower.endsWith('.pdf') || f.type === 'application/pdf') {
+      const b64 = await readFileAsBase64(f);
+      pdfs.push({ pdf_base64: b64, fileName: f.name });
+    } else {
+      const txt = await f.text();
+      xmls.push({ xml: txt, fileName: f.name });
+    }
+  }
+  return { xmls, pdfs };
+}
+
+function prettyFormatXml(xml) {
+  const raw = String(xml || '').trim();
+  if (!raw) return '';
+  const reg = /(>)(<)(\/*)/g;
+  const spaced = raw.replace(reg, '$1\n$2$3');
+  let pad = 0;
+  return spaced
+    .split('\n')
+    .map((line) => {
+      let indent = 0;
+      if (/.+<\/\w[^>]*>$/.test(line)) {
+        indent = 0;
+      } else if (/^<\/\w/.test(line)) {
+        if (pad > 0) pad -= 1;
+      } else if (/^<\w([^>]*[^/])?>.*$/.test(line) && !/^<\?/.test(line)) {
+        indent = 1;
+      }
+      const out = `${'  '.repeat(pad)}${line}`;
+      pad += indent;
+      return out;
+    })
+    .join('\n');
+}
+
+function renderInvoiceOriginAndFilesBadges(inv) {
+  const isSaida = inv.operation_type === 'saida';
+  const originTxt = inv.import_origin
+    || (inv.source === 'sefaz' ? (inv.nsu ? `SEFAZ (NSU ${inv.nsu})` : 'SEFAZ') : inv.source === 'erp_sql' ? 'SQL ERP' : inv.source === 'agent_folder' ? 'Agente Local' : 'Upload');
+  const badges = [`<span class="badge badge-neutral" style="font-size:10px" title="Como foi importada">${esc(originTxt)}</span>`];
+
+  if (inv.has_xml) {
+    badges.push('<span class="badge badge-pronta_entrada" style="font-size:10px">XML ✔</span>');
+  } else if (inv.has_xml === false) {
+    badges.push('<span class="badge badge-neutral" style="font-size:10px">XML Pendente</span>');
+  }
+
+  if (inv.has_pdf) {
+    const lbl = inv.pdf_source === 'erp_original' ? 'PDF ERP ✔' : 'PDF ✔';
+    badges.push(`<span class="badge badge-pronta_entrada" style="font-size:10px">${lbl}</span>`);
+  } else if (isSaida) {
+    badges.push('<span class="badge badge-neutral" style="font-size:10px">PDF ERP Pendente</span>');
+  }
+
+  if (isSaida && inv.xml_comp_status) {
+    if (inv.xml_comp_status === 'matched') {
+      badges.push('<span class="badge badge-pronta_entrada" style="font-size:10px">SQL×XML 100%</span>');
+    } else if (inv.xml_comp_status === 'divergent') {
+      badges.push(`<span class="badge badge-divergencia" style="font-size:10px">SQL×XML (${inv.xml_comp_diffs || '!'})</span>`);
+    }
+  }
+  return badges.join('');
+}
+
+async function openDocumentPreviewModal({ invoiceId, nfeNumber, kind = 'pdf', returnToDetail = false }) {
+  if (kind === 'pdf') {
+    const inlineUrl = `/api/invoices/${invoiceId}/pdf?inline=1`;
+    const downloadUrl = `/api/invoices/${invoiceId}/pdf?download=1`;
+    openModal(
+      `Visualização de PDF (DANFE) — NF-e #${nfeNumber || invoiceId}`,
+      `
+      <div class="stack-sm">
+        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap">
+          <div class="muted-sm">Visualizador integrado do PDF armazenado no FiscoTotal.</div>
+          <div class="row-gap">
+            ${returnToDetail ? `<button type="button" id="doc-back-inv" class="btn btn-outline btn-sm">← Voltar p/ Nota</button>` : ''}
+            <a class="btn btn-outline btn-sm" href="${inlineUrl}" target="_blank">Abrir em Nova Aba</a>
+            <a class="btn btn-primary btn-sm" href="${downloadUrl}" target="_blank">Baixar PDF</a>
+          </div>
+        </div>
+        <iframe src="${inlineUrl}" style="width:100%;height:72vh;border:1px solid var(--border);border-radius:8px;background:#525659"></iframe>
+      </div>
+      `,
+      true
+    );
+    const backBtn = document.getElementById('doc-back-inv');
+    if (backBtn) backBtn.addEventListener('click', () => openInvoiceModal(invoiceId));
+    return;
+  }
+
+  try {
+    const inlineUrl = `/api/invoices/${invoiceId}/xml?inline=1`;
+    const downloadUrl = `/api/invoices/${invoiceId}/xml?download=1`;
+    const resp = await fetch(inlineUrl, { credentials: 'same-origin' });
+    if (!resp.ok) {
+      const errJson = await resp.json().catch(() => ({}));
+      throw new Error(errJson.error || `Erro HTTP ${resp.status} ao carregar XML.`);
+    }
+    const rawXml = await resp.text();
+    const formatted = prettyFormatXml(rawXml);
+    openModal(
+      `Visualização de XML — NF-e #${nfeNumber || invoiceId}`,
+      `
+      <div class="stack-sm">
+        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap">
+          <div class="muted-sm">Conteúdo XML original armazenado no FiscoTotal (${rawXml.length.toLocaleString('pt-BR')} bytes).</div>
+          <div class="row-gap">
+            ${returnToDetail ? `<button type="button" id="doc-back-inv" class="btn btn-outline btn-sm">← Voltar p/ Nota</button>` : ''}
+            <button type="button" id="doc-copy-xml" class="btn btn-outline btn-sm">Copiar XML</button>
+            <a class="btn btn-outline btn-sm" href="${inlineUrl}" target="_blank">Abrir em Nova Aba</a>
+            <a class="btn btn-primary btn-sm" href="${downloadUrl}" target="_blank">Baixar XML</a>
+          </div>
+        </div>
+        <pre class="mono" style="max-height:70vh;overflow:auto;padding:12px;border-radius:8px;background:#0f172a;color:#e2e8f0;font-size:12px;line-height:1.45;white-space:pre-wrap;word-break:break-all">${esc(formatted)}</pre>
+      </div>
+      `,
+      true
+    );
+    const backBtn = document.getElementById('doc-back-inv');
+    if (backBtn) backBtn.addEventListener('click', () => openInvoiceModal(invoiceId));
+    const copyBtn = document.getElementById('doc-copy-xml');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', async () => {
+        await navigator.clipboard.writeText(rawXml);
+        toast('XML copiado para a área de transferência!', 'success');
+      });
+    }
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
 async function openInvoiceModal(invoiceId) {
   try {
     const data = await api(`/api/invoices/${invoiceId}`);
@@ -1109,13 +1281,23 @@ async function openInvoiceModal(invoiceId) {
     const destDisplayName = snap.dest_name || (isSaida ? 'Consumidor Não Identificado' : invoice.company_name);
     const destDisplayCnpj = snap.dest_cnpj ? fmtCnpj(snap.dest_cnpj) : isSaida ? 'Sem CNPJ/CPF' : fmtCnpj(invoice.company_cnpj);
     const destDisplayIe = snap.dest_ie || (isSaida ? '-' : invoice.company_ie || '-');
+    const orderNumber = snap.order_number || (invoice.sql_snapshot && invoice.sql_snapshot.order_number) || '';
+    const originDisplay = invoice.import_origin
+      || (invoice.source === 'sefaz'
+        ? `SEFAZ DistribuicaoDFe${invoice.nsu ? ` (NSU ${invoice.nsu})` : ''}`
+        : invoice.source === 'erp_sql'
+          ? 'SQL ERP (EcoCentauro)'
+          : invoice.source === 'agent_folder'
+            ? 'Agente Local (Pasta XML/PDF)'
+            : 'Upload Manual no Portal');
+    const xmlComp = invoice.xml_comparison || null;
 
     const html = `
       <div class="row-gap" style="justify-content:space-between;background:var(--surface-alt);padding:12px;border-radius:8px;border:1px solid var(--border)">
         <div>
-          <div style="font-size:15px;font-weight:700">NF-e #${esc(invoice.nfe_number)} (Série ${esc(invoice.series)}) — ${isSaida ? `Cliente: ${esc(destDisplayName)}` : esc(invoice.supplier_name)}</div>
+          <div style="font-size:15px;font-weight:700">NF-e #${esc(invoice.nfe_number)} (Série ${esc(invoice.series)})${orderNumber ? ` — Pedido #${esc(orderNumber)}` : ''} — ${isSaida ? `Cliente: ${esc(destDisplayName)}` : esc(invoice.supplier_name)}</div>
           <div class="mono muted-sm">Chave: ${esc(invoice.access_key)}</div>
-          <div class="muted-sm">Natureza Op.: ${esc(snap.nature_op || '-')} | Emissão: ${fmtDate(invoice.issued_at)} ${snap.protocol ? `| Protocolo: ${esc(snap.protocol)}` : ''}</div>
+          <div class="muted-sm">Natureza Op.: ${esc(snap.nature_op || '-')} | Emissão: ${fmtDate(invoice.issued_at)} ${snap.protocol ? `| Protocolo SEFAZ: ${esc(snap.protocol)}` : ''}</div>
           <div class="muted-sm">Emitente: ${esc(invoice.supplier_name)} (${esc(fmtCnpj(invoice.supplier_cnpj))}) | IE: ${esc(invoice.supplier_ie || '-')} | End.: ${esc(fmtAddrLine(snap.supplier_address))}</div>
           <div class="muted-sm">Destinatário: ${esc(destDisplayName)} (${esc(destDisplayCnpj)}) | IE: ${esc(destDisplayIe)} | End.: ${esc(fmtAddrLine(snap.dest_address))}</div>
         </div>
@@ -1123,6 +1305,91 @@ async function openInvoiceModal(invoiceId) {
           ${statusBadgeHtml(invoice)}
           <strong style="font-size:16px">${fmtMoney(invoice.total_value)}</strong>
           ${invoice.erp_protocol ? `<span class="mono badge badge-entrada_realizada">${esc(invoice.erp_protocol)}</span>` : ''}
+        </div>
+      </div>
+
+      <div style="border:1px solid var(--border);border-radius:8px;padding:12px;background:var(--surface-alt)" class="stack-sm">
+        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap">
+          <div>
+            <strong>${isSaida ? 'Fluxo de Venda (Dados via SQL + XML/PDF Gerados pelo ERP)' : 'Rastreamento de Compra (SEFAZ / Origem + XML e PDF Armazenados)'}</strong>
+            <div class="muted-sm" style="margin-top:2px">
+              <strong>Como foi importada:</strong> ${esc(originDisplay)}
+              ${invoice.nsu ? ` | <strong>NSU SEFAZ:</strong> <span class="mono">${esc(invoice.nsu)}</span>` : ''}
+              | <strong>Recebida em:</strong> ${fmtDate(invoice.received_at)}
+            </div>
+          </div>
+          <div class="row-gap" style="flex-wrap:wrap">
+            <span class="badge ${invoice.has_xml ? 'badge-pronta_entrada' : 'badge-neutral'}">${invoice.has_xml ? `XML Armazenado${invoice.xml_filename ? ` (${esc(invoice.xml_filename)})` : ''}` : 'XML Pendente'}</span>
+            <span class="badge ${invoice.has_pdf ? 'badge-pronta_entrada' : 'badge-neutral'}">${
+              invoice.has_pdf
+                ? invoice.pdf_source === 'erp_original'
+                  ? `PDF Original ERP${invoice.pdf_filename ? ` (${esc(invoice.pdf_filename)})` : ''}`
+                  : 'PDF DANFE Armazenado'
+                : isSaida
+                  ? 'PDF Original do ERP Pendente'
+                  : 'PDF Pendente'
+            }</span>
+          </div>
+        </div>
+
+        ${
+          isSaida && xmlComp
+            ? `<div class="alert ${
+                xmlComp.status === 'matched'
+                  ? 'alert-success'
+                  : xmlComp.status === 'divergent'
+                    ? 'alert-danger'
+                    : 'alert-info'
+              }" style="margin:0">
+                <strong>Conferência SQL (EcoCentauro) × XML da NF-e:</strong> ${esc(xmlComp.summary || '')}
+                ${
+                  Array.isArray(xmlComp.differences) && xmlComp.differences.length > 0
+                    ? `<div class="table-wrap" style="margin-top:8px;max-height:180px;overflow:auto;background:#fff;border-radius:6px">
+                        <table>
+                          <thead><tr><th>Escopo</th><th>Campo</th><th>Valor no SQL (ERP)</th><th>Valor no XML</th></tr></thead>
+                          <tbody>
+                            ${xmlComp.differences
+                              .map(
+                                (df) => `<tr>
+                                  <td>${df.item_number ? `Item #${df.item_number}` : 'Cabeçalho NF'}</td>
+                                  <td><strong>${esc(df.label || df.field)}</strong></td>
+                                  <td class="mono">${esc(String(df.sql_value ?? '-'))}</td>
+                                  <td class="mono">${esc(String(df.xml_value ?? '-'))}</td>
+                                </tr>`
+                              )
+                              .join('')}
+                          </tbody>
+                        </table>
+                      </div>`
+                    : ''
+                }
+              </div>`
+            : ''
+        }
+
+        <div class="row-gap" style="justify-content:space-between;flex-wrap:wrap;padding-top:4px;border-top:1px dashed var(--border)">
+          <div class="row-gap" style="flex-wrap:wrap">
+            ${
+              canDownload
+                ? `${
+                    invoice.has_xml
+                      ? `<button type="button" class="btn btn-outline btn-sm" id="modal-view-xml">Visualizar XML</button>
+                         <a class="btn btn-outline btn-sm" href="/api/invoices/${invoice.id}/xml?download=1" target="_blank">Baixar XML</a>`
+                      : ''
+                  }
+                  ${
+                    invoice.has_pdf || (!isSaida && invoice.has_xml)
+                      ? `<button type="button" class="btn btn-primary btn-sm" id="modal-view-pdf">Visualizar PDF</button>
+                         <a class="btn btn-outline btn-sm" href="/api/invoices/${invoice.id}/pdf?download=1" target="_blank">Baixar PDF</a>`
+                      : ''
+                  }`
+                : '<span class="badge badge-divergencia">Visualização e download bloqueados enquanto Em Análise no Fiscal</span>'
+            }
+          </div>
+          <form id="modal-attach-files-form" class="row-gap" style="flex-wrap:wrap">
+            <input id="modal-attach-input" type="file" accept=".xml,.pdf" multiple style="font-size:12px;max-width:240px" />
+            <button type="submit" class="btn btn-outline btn-sm">Importar / Anexar XML ou PDF</button>
+          </form>
         </div>
       </div>
 
@@ -1342,8 +1609,16 @@ async function openInvoiceModal(invoiceId) {
         <div class="row-gap">
           ${
             canDownload
-              ? `<a class="btn btn-outline btn-sm" href="/api/invoices/${invoice.id}/xml" target="_blank">Baixar XML</a>
-                 <a class="btn btn-outline btn-sm" href="/api/invoices/${invoice.id}/pdf" target="_blank">Baixar PDF (DANFE)</a>`
+              ? `${
+                  invoice.has_xml
+                    ? `<a class="btn btn-outline btn-sm" href="/api/invoices/${invoice.id}/xml?download=1" target="_blank">Baixar XML</a>`
+                    : ''
+                }
+                ${
+                  invoice.has_pdf || (!isSaida && invoice.has_xml)
+                    ? `<a class="btn btn-outline btn-sm" href="/api/invoices/${invoice.id}/pdf?download=1" target="_blank">Baixar PDF (DANFE)</a>`
+                    : ''
+                }`
               : `<span class="badge badge-divergencia">XML/PDF bloqueados enquanto Em Análise no Fiscal</span>`
           }
           ${
@@ -1532,6 +1807,58 @@ async function openInvoiceModal(invoiceId) {
     bindRevalBtn('modal-reval-auto', 'auto');
     bindRevalBtn('modal-reval-div', 'divergencia');
     bindRevalBtn('modal-reval-ana', 'em_analise');
+
+    const viewXmlBtn = document.getElementById('modal-view-xml');
+    if (viewXmlBtn) {
+      viewXmlBtn.addEventListener('click', () =>
+        openDocumentPreviewModal({ invoiceId: invoice.id, nfeNumber: invoice.nfe_number, kind: 'xml', returnToDetail: true })
+      );
+    }
+    const viewPdfBtn = document.getElementById('modal-view-pdf');
+    if (viewPdfBtn) {
+      viewPdfBtn.addEventListener('click', () =>
+        openDocumentPreviewModal({ invoiceId: invoice.id, nfeNumber: invoice.nfe_number, kind: 'pdf', returnToDetail: true })
+      );
+    }
+    const attachForm = document.getElementById('modal-attach-files-form');
+    if (attachForm) {
+      attachForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const fileInp = document.getElementById('modal-attach-input');
+        const files = Array.from((fileInp && fileInp.files) || []);
+        if (files.length === 0) {
+          toast('Selecione um arquivo .xml e/ou .pdf para anexar.', 'error');
+          return;
+        }
+        try {
+          const { xmls, pdfs } = await splitSelectedXmlAndPdfFiles(files);
+          const payload = {};
+          if (xmls[0]) {
+            payload.xml = xmls[0].xml;
+            payload.xml_filename = xmls[0].fileName;
+          }
+          if (pdfs[0]) {
+            payload.pdf_base64 = pdfs[0].pdf_base64;
+            payload.pdf_filename = pdfs[0].fileName;
+          }
+          await api(`/api/invoices/${invoice.id}/attachments`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          if (xmls[0] && pdfs[0]) {
+            // If xml + pdf were both sent, ensure standalone pdf attach also fired when needed
+            await api(`/api/invoices/${invoice.id}/attachments`, {
+              method: 'POST',
+              body: JSON.stringify({ pdf_base64: pdfs[0].pdf_base64, pdf_filename: pdfs[0].fileName }),
+            });
+          }
+          toast('Arquivo(s) importado(s) e armazenado(s) na NF-e com sucesso!', 'success');
+          await openInvoiceModal(invoice.id);
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    }
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -1555,19 +1882,19 @@ async function renderImportXmlView() {
 
   main.innerHTML = `
     <div class="card" style="max-width:680px">
-      <div class="card-header"><h3>Upload de XML de NF-e</h3></div>
+      <div class="card-header"><h3>Upload de XML e PDF de NF-e (Compras e Vendas)</h3></div>
       <form id="user-xml-form" class="stack-md">
         <div class="field">
-          <label>Empresa Destinatária (CNPJ liberado)</label>
+          <label>Empresa (CNPJ liberado)</label>
           <select id="uxml-company">
             ${companies.map((c) => `<option value="${c.id}">${esc(fmtCnpj(c.cnpj))} — ${esc(c.razao_social)}</option>`).join('')}
           </select>
         </div>
         <div class="field">
-          <label>Arquivos .xml de NF-e (pode selecionar vários)</label>
-          <input id="uxml-files" type="file" accept=".xml" multiple required />
+          <label>Arquivos .xml e/ou .pdf gerados pelo ERP ou fornecedor (pode selecionar vários juntos)</label>
+          <input id="uxml-files" type="file" accept=".xml,.pdf" multiple required />
         </div>
-        <button type="submit" class="btn btn-success">Enviar XMLs e Validar Regras</button>
+        <button type="submit" class="btn btn-success">Importar, Armazenar e Conferir</button>
         <div id="uxml-results" class="stack-sm"></div>
       </form>
     </div>
@@ -1578,22 +1905,30 @@ async function renderImportXmlView() {
     const files = Array.from(document.getElementById('uxml-files').files || []);
     if (files.length === 0) return;
     try {
-      const xmls = await Promise.all(files.map((f) => f.text()));
+      const { xmls, pdfs } = await splitSelectedXmlAndPdfFiles(files);
       const res = await api('/api/invoices/import-xml', {
         method: 'POST',
         body: JSON.stringify({
           company_id: Number(document.getElementById('uxml-company').value),
           xmls,
+          pdfs,
         }),
       });
-      const okCount = res.results.filter((r) => r.ok && (r.created || r.upgraded)).length;
-      toast(`Importação concluída: ${okCount} nota(s) processada(s).`, okCount > 0 ? 'success' : 'info');
+      const okCount = res.results.filter((r) => r.ok && (r.created || r.upgraded || r.attached || r.queued_pending)).length;
+      toast(`Importação concluída: ${okCount} arquivo(s) processado(s)/armazenado(s).`, okCount > 0 ? 'success' : 'info');
       document.getElementById('uxml-results').innerHTML = res.results
         .map((r, idx) => {
-          if (!r.ok) return `<div class="alert alert-danger">Arquivo ${idx + 1}: ${esc(r.error)}</div>`;
+          const labelName = r.fileName ? ` (${r.fileName})` : '';
+          if (!r.ok) return `<div class="alert alert-danger">Arquivo ${idx + 1}${esc(labelName)}: ${esc(r.error)}</div>`;
+          if (r.kind === 'pdf') {
+            return r.attached
+              ? `<div class="alert alert-success">PDF${esc(labelName)}: armazenado e vinculado à NF-e #${esc(r.nfe_number || r.access_key)}.</div>`
+              : `<div class="alert alert-info">PDF${esc(labelName)}: armazenado (${esc(r.access_key)}) aguardando sincronização da NF-e.</div>`;
+          }
           const statusTxt = ['divergencia', 'em_analise'].includes(r.status) ? 'Em Análise no Fiscal' : 'Pronta para Entrada';
+          const compTxt = r.xml_comparison && r.xml_comparison.summary ? ` — ${r.xml_comparison.summary}` : '';
           if (r.duplicate) return `<div class="alert alert-info">NF #${esc(r.nfe_number || r.access_key)}: já cadastrada (${esc(statusTxt)}).</div>`;
-          return `<div class="alert alert-success">NF #${esc(r.nfe_number || r.access_key)}: importada (${esc(statusTxt)}).</div>`;
+          return `<div class="alert alert-success">NF #${esc(r.nfe_number || r.access_key)}: armazenada (${esc(statusTxt)})${esc(compTxt)}</div>`;
         })
         .join('');
     } catch (err) {
@@ -1966,23 +2301,23 @@ async function renderCompaniesView() {
       </div>
 
       <div class="card">
-        <div class="card-header"><h3>Importar XML de NF-e</h3></div>
+        <div class="card-header"><h3>Importar XML e PDF de NF-e (Compras e Vendas)</h3></div>
         <form id="xml-import-form" class="stack-md">
           <div class="field">
-            <label>Empresa Destinatária</label>
+            <label>Empresa (CNPJ)</label>
             <select id="xml-company">
               ${companies.map((c) => `<option value="${c.id}">${esc(fmtCnpj(c.cnpj))} — ${esc(c.razao_social)}</option>`).join('')}
             </select>
           </div>
           <div class="field">
-            <label>Selecione um ou mais arquivos .xml de NF-e</label>
-            <input id="xml-files" type="file" accept=".xml" multiple />
+            <label>Selecione arquivos .xml e/ou .pdf (DANFE gerado pelo EcoCentauro ou fornecedor)</label>
+            <input id="xml-files" type="file" accept=".xml,.pdf" multiple />
           </div>
           <label class="checkbox-item">
             <input id="xml-ignore-dest" type="checkbox" />
-            Permitir importar mesmo se CNPJ destinatário do XML for diferente (testes)
+            Permitir importar mesmo se CNPJ do XML for diferente (testes)
           </label>
-          <button type="submit" class="btn btn-success">Importar e Validar Regras</button>
+          <button type="submit" class="btn btn-success">Importar, Armazenar e Conferir</button>
           <div id="xml-import-results" class="stack-sm"></div>
         </form>
       </div>
@@ -2181,34 +2516,42 @@ async function renderCompaniesView() {
     e.preventDefault();
     const files = Array.from(document.getElementById('xml-files').files || []);
     if (files.length === 0) {
-      toast('Selecione ao menos um arquivo XML.', 'error');
+      toast('Selecione ao menos um arquivo XML ou PDF.', 'error');
       return;
     }
     try {
-      const xmls = await Promise.all(files.map((f) => f.text()));
+      const { xmls, pdfs } = await splitSelectedXmlAndPdfFiles(files);
       const res = await api('/api/invoices/import-xml', {
         method: 'POST',
         body: JSON.stringify({
           company_id: Number(document.getElementById('xml-company').value),
           xmls,
+          pdfs,
           ignore_dest_mismatch: document.getElementById('xml-ignore-dest').checked,
         }),
       });
-      const okCount = res.results.filter((r) => r.ok && (r.created || r.upgraded)).length;
+      const okCount = res.results.filter((r) => r.ok && (r.created || r.upgraded || r.attached || r.queued_pending)).length;
       const dupCount = res.results.filter((r) => r.ok && r.duplicate).length;
       const errCount = res.results.filter((r) => !r.ok).length;
-      toast(`Importação: ${okCount} importada(s), ${dupCount} já existente(s), ${errCount} erro(s).`, okCount > 0 ? 'success' : 'info');
+      toast(`Importação: ${okCount} processado(s)/anexado(s), ${dupCount} já existente(s), ${errCount} erro(s).`, okCount > 0 ? 'success' : 'info');
       const box = document.getElementById('xml-import-results');
       if (box) {
         box.innerHTML = res.results
           .map((r, idx) => {
+            const labelName = r.fileName ? ` (${r.fileName})` : '';
             if (!r.ok) {
-              return `<div class="alert alert-danger">Arquivo ${idx + 1}: ${esc(r.error)}</div>`;
+              return `<div class="alert alert-danger">Arquivo ${idx + 1}${esc(labelName)}: ${esc(r.error)}</div>`;
             }
+            if (r.kind === 'pdf') {
+              return r.attached
+                ? `<div class="alert alert-success">PDF${esc(labelName)}: armazenado na NF-e #${esc(r.nfe_number || r.access_key)}.</div>`
+                : `<div class="alert alert-info">PDF${esc(labelName)}: guardado (${esc(r.access_key)}) aguardando NF-e.</div>`;
+            }
+            const compTxt = r.xml_comparison && r.xml_comparison.summary ? ` — ${r.xml_comparison.summary}` : '';
             if (r.duplicate) {
               return `<div class="alert alert-info">NF #${esc(r.nfe_number || r.access_key)}: já cadastrada (${esc(r.status)}).</div>`;
             }
-            return `<div class="alert alert-success">NF #${esc(r.nfe_number || r.access_key)}: importada (${esc(r.status)}).</div>`;
+            return `<div class="alert alert-success">NF #${esc(r.nfe_number || r.access_key)}: armazenada (${esc(r.status)})${esc(compTxt)}</div>`;
           })
           .join('');
       }
@@ -3023,14 +3366,18 @@ async function openConnectorAdminModal(company, connector) {
             <input id="ca-port" type="number" value="${esc(cfg.db_port || (connector.erp_type === 'eptus_mysql' ? 3306 : 3050))}" />
           </div>
         </div>
-        <div class="grid-2" style="gap:10px">
+        <div class="grid-3" style="gap:10px">
           <div class="field">
             <label>Caminho do .fdb (Firebird) ou Banco (MySQL)</label>
             <input id="ca-db" value="${esc(cfg.db_database || '')}" placeholder="Ex.: C:\\ECOSIS\\DADOS\\ECODADOS.ECO" />
           </div>
           <div class="field">
-            <label>Pasta de XMLs Autorizados</label>
+            <label>Pasta de XMLs do ERP (Vendas/Compras)</label>
             <input id="ca-xml" value="${esc(cfg.xml_path || '')}" placeholder="Ex.: C:\\ecosis\\nfe\\Arquivos\\04\\NFe" />
+          </div>
+          <div class="field">
+            <label>Pasta de PDFs do ERP (opcional — vazio usa a de XMLs)</label>
+            <input id="ca-pdf" value="${esc(cfg.pdf_path || '')}" placeholder="Ex.: C:\\ecosis\\nfe\\Arquivos\\04\\NFe" />
           </div>
         </div>
         <div class="grid-2" style="gap:10px">
@@ -3190,6 +3537,7 @@ async function openConnectorAdminModal(company, connector) {
           db_port: Number(document.getElementById('ca-port').value || 3050),
           db_database: document.getElementById('ca-db').value,
           xml_path: document.getElementById('ca-xml').value,
+          pdf_path: document.getElementById('ca-pdf') ? document.getElementById('ca-pdf').value : '',
           db_user: document.getElementById('ca-user').value,
           db_password: document.getElementById('ca-pass').value || undefined,
           products_query: document.getElementById('ca-prod-sql').value,
@@ -3239,7 +3587,9 @@ async function openConnectorAdminModal(company, connector) {
         : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, P.ESTDISPONIVEL AS ESTOQUE, PG.CODIGOBARRA AS COD_BARRAS, PG.CLASSIFICACAOFISCAL AS NCM, PG.CODIGOFABRICA AS COD_FABRICA, PG.REFERENCIA AS REFERENCIA, P.CUSTOFABRICA AS CUSTO_FABRICA, P.CUSTOFINAL AS CUSTO_FINAL, P.MARGEMLUCRO AS MARGEM, P.PRPRATICADO AS PRECO_VENDA, P.ATIVO AS ATIVO FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
       compra_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
       compra_cupom: `SELECT FIRST 5000 DOC_ID AS NUMERO_DOC, DATA AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
-      venda_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, CLIENTE AS CLIENTE, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      venda_fiscal: isMy
+        ? `SELECT NF AS NUMERO_NF, SERIE AS SERIE, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, CLIENTE AS CLIENTE, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}' LIMIT 5000`
+        : `SELECT FIRST 5000 LPAD(TRIM(CAST(P.NOTANFE AS VARCHAR(10))), 7, '0') AS NUMERO_NF, TRIM(CAST(P.SERIENFE AS VARCHAR(5))) AS SERIE, TRIM(P.NUMERODUNFE) AS CHAVE_NFE, P.NFDATA AS DATA_EMISSAO, P.CODIGO AS PEDIDO, P.CLIENTE AS COD_CLIENTE, COALESCE(CG.NOME, P.CLIENTENOME) AS CLIENTE, TRIM(COALESCE(CG.CPFCNPJ, P.CPFCNPJCONSUMIDOR, '')) AS CPF_CNPJ, TRIM(COALESCE(CG.RGIE, '')) AS IE_CLIENTE, TRIM(COALESCE(CID.ESTADO, '')) AS UF, P.VALORBRUTO AS VL_PRODUTOS_NF, COALESCE(P.FRETE, 0) AS VL_FRETE_NF, COALESCE(P.SEGURO, 0) AS VL_SEGURO_NF, COALESCE(P.DESPESAS, 0) AS VL_DESPESAS_NF, COALESCE(P.VALORDESCONTO, 0) AS VL_DESCONTO_NF, COALESCE(NULLIF(P.VALORTOTALNOTA, 0), P.VALORLIQUIDO) AS VL_TOTAL_NF, (SELECT COUNT(*) FROM TVENPRODUTO I2 WHERE I2.EMPRESA = I.EMPRESA AND I2.PEDIDO = I.PEDIDO AND COALESCE(I2.QTDECANCELADA, 0) = 0 AND I2.IDENTIFICADOR <= I.IDENTIFICADOR) AS NUM_ITEM, I.PRODUTO AS CODIGO, COALESCE(NULLIF(TRIM(I.DESCRICAOEDITADA), ''), PG.DESCRICAO) AS DESCRICAO, CASE WHEN TRIM(COALESCE(PG.CODIGOBARRA, '')) STARTING WITH '999' OR TRIM(COALESCE(PG.CODIGOBARRA, '')) = '' THEN 'SEM GTIN' ELSE TRIM(PG.CODIGOBARRA) END AS COD_BARRAS, COALESCE(NULLIF(TRIM(I.NCM), ''), PG.CLASSIFICACAOFISCAL) AS NCM, COALESCE(NULLIF(TRIM(I.CFOP), ''), P.CFOP) AS CFOP, CASE WHEN COALESCE(EMP.CODIGOCRT, 3) IN (1, 4) AND TRIM(COALESCE(I.CSOSN, '')) <> '' THEN TRIM(I.CSOSN) WHEN CHAR_LENGTH(TRIM(COALESCE(I.CSF, ''))) = 3 THEN SUBSTRING(TRIM(I.CSF) FROM 2 FOR 2) ELSE TRIM(COALESCE(I.CSF, '')) END AS CST, COALESCE(NULLIF(TRIM(I.EMBALAGEM), ''), PG.EMBALAGEM) AS UNIDADE, I.QTDE AS QUANTIDADE, I.PRVENDIDO AS VL_UNITARIO, ROUND(I.QTDE * I.PRVENDIDO, 2) AS VL_BRUTO_ITEM, COALESCE(I.VLRDESC, 0) AS VL_DESCONTO, COALESCE(I.FRETE, 0) AS VL_FRETE_ITEM, COALESCE(I.SEGURO, 0) AS VL_SEGURO_ITEM, COALESCE(I.DESPESAS, 0) AS VL_DESPESAS_ITEM, I.VLRLIQUIDO AS VL_TOTAL, COALESCE(I.BASETRIBUTADO, 0) AS BC_ICMS, COALESCE(I.ALIQUOTAICMS, 0) AS ALIQ_ICMS, COALESCE(I.ICMSPROPRIO, 0) AS VL_ICMS, COALESCE(I.BASESUBST, 0) AS BC_ICMS_ST, COALESCE(I.ALIQUOTAICMSSUBST, 0) AS ALIQ_ICMS_ST, COALESCE(I.ICMSDEVIDO, 0) AS VL_ICMS_ST, COALESCE(I.IPIVALOR, 0) AS VL_IPI, COALESCE(I.VALORPIS, 0) AS VL_PIS, COALESCE(I.VALORCOFINS, 0) AS VL_COFINS, TRIM(COALESCE(IB.CSTIBSCBS, '')) AS IBSCBS_CST, TRIM(COALESCE(IB.CCLASSTRIBIBSCBS, '')) AS C_CLASS_TRIB, COALESCE(IB.VBCIBSCBS, 0) AS VL_BC_IBSCBS, COALESCE(IB.VIBS, 0) AS VL_IBS, COALESCE(IB.VCBS, 0) AS VL_CBS, COALESCE(IB.VIS, 0) AS VL_IS FROM TVENPEDIDO P INNER JOIN TGEREMPRESA EMP ON EMP.CODIGO = P.EMPRESA INNER JOIN TVENPRODUTO I ON I.EMPRESA = P.EMPRESA AND I.PEDIDO = P.CODIGO LEFT JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = I.PRODUTO LEFT JOIN TRECCLIENTEGERAL CG ON CG.CODIGO = P.CLIENTE LEFT JOIN TGERCIDADE CID ON CID.CODIGO = CG.CIDADE LEFT JOIN TVENPRODUTOIBSCBSIS IB ON IB.EMPRESA = I.EMPRESA AND IB.PEDIDO = I.PEDIDO AND IB.IDENTIFICADOR = I.IDENTIFICADOR WHERE P.EMPRESA = '04' AND P.NFELETRONICA = 'S' AND P.NOTANFE IS NOT NULL AND P.NOTANFE > 0 AND P.NFDATA >= '${dt6}' AND P.STATUS = 'EFE' AND COALESCE(P.NFCANCELADA, 'N') <> 'S' AND COALESCE(P.NFCANCELADAAVULSA, 'N') <> 'S' AND COALESCE(P.DENEGADA, 'N') <> 'S' AND COALESCE(P.INUTILIZADA, 'N') <> 'S' AND COALESCE(I.QTDECANCELADA, 0) = 0 ORDER BY P.NOTANFE DESC, I.IDENTIFICADOR ASC`,
       venda_cupom: `SELECT FIRST 5000 COO AS NUMERO_CUPOM, DATA AS DATA_EMISSAO, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM VENDAS_CUPOM WHERE DATA >= '${dt6}'`,
       custom: 'SELECT FIRST 100 * FROM TESTPRODUTOGERAL',
     };
@@ -4310,14 +4660,18 @@ async function openConnectorAdminModal(company, connector) {
             <input id="ca-port" type="number" value="${esc(cfg.db_port || (connector.erp_type === 'eptus_mysql' ? 3306 : 3050))}" />
           </div>
         </div>
-        <div class="grid-2" style="gap:10px">
+        <div class="grid-3" style="gap:10px">
           <div class="field">
             <label>Caminho do .fdb (Firebird) ou Banco (MySQL)</label>
             <input id="ca-db" value="${esc(cfg.db_database || '')}" placeholder="Ex.: C:\\ECOSIS\\DADOS\\ECODADOS.ECO" />
           </div>
           <div class="field">
-            <label>Pasta de XMLs Autorizados</label>
+            <label>Pasta de XMLs do ERP (Vendas/Compras)</label>
             <input id="ca-xml" value="${esc(cfg.xml_path || '')}" placeholder="Ex.: C:\\ecosis\\nfe\\Arquivos\\04\\NFe" />
+          </div>
+          <div class="field">
+            <label>Pasta de PDFs do ERP (opcional — vazio usa a de XMLs)</label>
+            <input id="ca-pdf" value="${esc(cfg.pdf_path || '')}" placeholder="Ex.: C:\\ecosis\\nfe\\Arquivos\\04\\NFe" />
           </div>
         </div>
         <div class="grid-2" style="gap:10px">
@@ -4477,6 +4831,7 @@ async function openConnectorAdminModal(company, connector) {
           db_port: Number(document.getElementById('ca-port').value || 3050),
           db_database: document.getElementById('ca-db').value,
           xml_path: document.getElementById('ca-xml').value,
+          pdf_path: document.getElementById('ca-pdf') ? document.getElementById('ca-pdf').value : '',
           db_user: document.getElementById('ca-user').value,
           db_password: document.getElementById('ca-pass').value || undefined,
           products_query: document.getElementById('ca-prod-sql').value,
@@ -4526,7 +4881,9 @@ async function openConnectorAdminModal(company, connector) {
         : 'SELECT FIRST 5000 P.PRODUTO AS CODIGO, PG.DESCRICAO AS DESCRICAO, P.ESTDISPONIVEL AS ESTOQUE, PG.CODIGOBARRA AS COD_BARRAS, PG.CLASSIFICACAOFISCAL AS NCM, PG.CODIGOFABRICA AS COD_FABRICA, PG.REFERENCIA AS REFERENCIA, P.CUSTOFABRICA AS CUSTO_FABRICA, P.CUSTOFINAL AS CUSTO_FINAL, P.MARGEMLUCRO AS MARGEM, P.PRPRATICADO AS PRECO_VENDA, P.ATIVO AS ATIVO FROM TESTPRODUTO P INNER JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = P.PRODUTO WHERE P.ATIVO = \'S\'',
       compra_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM COMPRAS_ITENS WHERE EMISSAO >= '${dt6}'`,
       compra_cupom: `SELECT FIRST 5000 DOC_ID AS NUMERO_DOC, DATA AS DATA_EMISSAO, FORNECEDOR AS FORNECEDOR, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM COMPRAS_CUPOM WHERE DATA >= '${dt6}'`,
-      venda_fiscal: `SELECT FIRST 5000 NF AS NUMERO_NF, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, CLIENTE AS CLIENTE, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}'`,
+      venda_fiscal: isMy
+        ? `SELECT NF AS NUMERO_NF, SERIE AS SERIE, CHAVE AS CHAVE_NFE, EMISSAO AS DATA_EMISSAO, CLIENTE AS CLIENTE, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, CFOP AS CFOP, CST AS CST, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL, VLICMS AS VL_ICMS, VLST AS VL_ICMS_ST FROM VENDAS_ITENS WHERE EMISSAO >= '${dt6}' LIMIT 5000`
+        : `SELECT FIRST 5000 LPAD(TRIM(CAST(P.NOTANFE AS VARCHAR(10))), 7, '0') AS NUMERO_NF, TRIM(CAST(P.SERIENFE AS VARCHAR(5))) AS SERIE, TRIM(P.NUMERODUNFE) AS CHAVE_NFE, P.NFDATA AS DATA_EMISSAO, P.CODIGO AS PEDIDO, P.CLIENTE AS COD_CLIENTE, COALESCE(CG.NOME, P.CLIENTENOME) AS CLIENTE, TRIM(COALESCE(CG.CPFCNPJ, P.CPFCNPJCONSUMIDOR, '')) AS CPF_CNPJ, TRIM(COALESCE(CG.RGIE, '')) AS IE_CLIENTE, TRIM(COALESCE(CID.ESTADO, '')) AS UF, P.VALORBRUTO AS VL_PRODUTOS_NF, COALESCE(P.FRETE, 0) AS VL_FRETE_NF, COALESCE(P.SEGURO, 0) AS VL_SEGURO_NF, COALESCE(P.DESPESAS, 0) AS VL_DESPESAS_NF, COALESCE(P.VALORDESCONTO, 0) AS VL_DESCONTO_NF, COALESCE(NULLIF(P.VALORTOTALNOTA, 0), P.VALORLIQUIDO) AS VL_TOTAL_NF, (SELECT COUNT(*) FROM TVENPRODUTO I2 WHERE I2.EMPRESA = I.EMPRESA AND I2.PEDIDO = I.PEDIDO AND COALESCE(I2.QTDECANCELADA, 0) = 0 AND I2.IDENTIFICADOR <= I.IDENTIFICADOR) AS NUM_ITEM, I.PRODUTO AS CODIGO, COALESCE(NULLIF(TRIM(I.DESCRICAOEDITADA), ''), PG.DESCRICAO) AS DESCRICAO, CASE WHEN TRIM(COALESCE(PG.CODIGOBARRA, '')) STARTING WITH '999' OR TRIM(COALESCE(PG.CODIGOBARRA, '')) = '' THEN 'SEM GTIN' ELSE TRIM(PG.CODIGOBARRA) END AS COD_BARRAS, COALESCE(NULLIF(TRIM(I.NCM), ''), PG.CLASSIFICACAOFISCAL) AS NCM, COALESCE(NULLIF(TRIM(I.CFOP), ''), P.CFOP) AS CFOP, CASE WHEN COALESCE(EMP.CODIGOCRT, 3) IN (1, 4) AND TRIM(COALESCE(I.CSOSN, '')) <> '' THEN TRIM(I.CSOSN) WHEN CHAR_LENGTH(TRIM(COALESCE(I.CSF, ''))) = 3 THEN SUBSTRING(TRIM(I.CSF) FROM 2 FOR 2) ELSE TRIM(COALESCE(I.CSF, '')) END AS CST, COALESCE(NULLIF(TRIM(I.EMBALAGEM), ''), PG.EMBALAGEM) AS UNIDADE, I.QTDE AS QUANTIDADE, I.PRVENDIDO AS VL_UNITARIO, ROUND(I.QTDE * I.PRVENDIDO, 2) AS VL_BRUTO_ITEM, COALESCE(I.VLRDESC, 0) AS VL_DESCONTO, COALESCE(I.FRETE, 0) AS VL_FRETE_ITEM, COALESCE(I.SEGURO, 0) AS VL_SEGURO_ITEM, COALESCE(I.DESPESAS, 0) AS VL_DESPESAS_ITEM, I.VLRLIQUIDO AS VL_TOTAL, COALESCE(I.BASETRIBUTADO, 0) AS BC_ICMS, COALESCE(I.ALIQUOTAICMS, 0) AS ALIQ_ICMS, COALESCE(I.ICMSPROPRIO, 0) AS VL_ICMS, COALESCE(I.BASESUBST, 0) AS BC_ICMS_ST, COALESCE(I.ALIQUOTAICMSSUBST, 0) AS ALIQ_ICMS_ST, COALESCE(I.ICMSDEVIDO, 0) AS VL_ICMS_ST, COALESCE(I.IPIVALOR, 0) AS VL_IPI, COALESCE(I.VALORPIS, 0) AS VL_PIS, COALESCE(I.VALORCOFINS, 0) AS VL_COFINS, TRIM(COALESCE(IB.CSTIBSCBS, '')) AS IBSCBS_CST, TRIM(COALESCE(IB.CCLASSTRIBIBSCBS, '')) AS C_CLASS_TRIB, COALESCE(IB.VBCIBSCBS, 0) AS VL_BC_IBSCBS, COALESCE(IB.VIBS, 0) AS VL_IBS, COALESCE(IB.VCBS, 0) AS VL_CBS, COALESCE(IB.VIS, 0) AS VL_IS FROM TVENPEDIDO P INNER JOIN TGEREMPRESA EMP ON EMP.CODIGO = P.EMPRESA INNER JOIN TVENPRODUTO I ON I.EMPRESA = P.EMPRESA AND I.PEDIDO = P.CODIGO LEFT JOIN TESTPRODUTOGERAL PG ON PG.CODIGO = I.PRODUTO LEFT JOIN TRECCLIENTEGERAL CG ON CG.CODIGO = P.CLIENTE LEFT JOIN TGERCIDADE CID ON CID.CODIGO = CG.CIDADE LEFT JOIN TVENPRODUTOIBSCBSIS IB ON IB.EMPRESA = I.EMPRESA AND IB.PEDIDO = I.PEDIDO AND IB.IDENTIFICADOR = I.IDENTIFICADOR WHERE P.EMPRESA = '04' AND P.NFELETRONICA = 'S' AND P.NOTANFE IS NOT NULL AND P.NOTANFE > 0 AND P.NFDATA >= '${dt6}' AND P.STATUS = 'EFE' AND COALESCE(P.NFCANCELADA, 'N') <> 'S' AND COALESCE(P.NFCANCELADAAVULSA, 'N') <> 'S' AND COALESCE(P.DENEGADA, 'N') <> 'S' AND COALESCE(P.INUTILIZADA, 'N') <> 'S' AND COALESCE(I.QTDECANCELADA, 0) = 0 ORDER BY P.NOTANFE DESC, I.IDENTIFICADOR ASC`,
       venda_cupom: `SELECT FIRST 5000 COO AS NUMERO_CUPOM, DATA AS DATA_EMISSAO, PRODUTO AS CODIGO, DESCRICAO AS DESCRICAO, NCM AS NCM, QTDE AS QUANTIDADE, VLUNIT AS VL_UNITARIO, VLTOTAL AS VL_TOTAL FROM VENDAS_CUPOM WHERE DATA >= '${dt6}'`,
       custom: 'SELECT FIRST 100 * FROM TESTPRODUTOGERAL',
     };
