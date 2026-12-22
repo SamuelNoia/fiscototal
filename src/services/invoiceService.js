@@ -148,18 +148,28 @@ function compareSaleSqlWithXml(sqlSnapshot, parsedXml) {
 
   const st = sqlSnapshot.totals || {};
   const xt = parsedXml.totals || {};
+  const sqlItems = Array.isArray(sqlSnapshot.items) ? sqlSnapshot.items : [];
+  const xmlItems = Array.isArray(parsedXml.items) ? parsedXml.items : [];
+  const simplesCsosnSet = new Set(['101', '102', '103', '201', '202', '203', '300', '400', '500', '900']);
+  const isSimplesNoIcmsHighlight =
+    Number(xt.total_icms || 0) === 0 &&
+    xmlItems.length > 0 &&
+    xmlItems.every((xIt) => {
+      const xCst = normalizeCstForCompare(xIt.cst_csosn);
+      return Number(xIt.icms_value || 0) === 0 && simplesCsosnSet.has(xCst);
+    });
+
   checkNum('header', null, 'total_products', 'Total Produtos (vProd)', st.total_products, xt.total_products, 0.03);
   checkNum('header', null, 'total_discount', 'Total Desconto (vDesc)', st.total_discount, xt.total_discount, 0.03);
   checkNum('header', null, 'total_freight', 'Total Frete (vFrete)', st.total_freight, xt.total_freight, 0.03);
   checkNum('header', null, 'total_value', 'Valor Total NF (vNF)', st.total_value, xt.total_value, 0.03);
-  checkNum('header', null, 'total_icms', 'Total ICMS', st.total_icms, xt.total_icms, 0.05);
+  if (!isSimplesNoIcmsHighlight) {
+    checkNum('header', null, 'total_icms', 'Total ICMS', st.total_icms, xt.total_icms, 0.05);
+  }
   checkNum('header', null, 'total_icms_st', 'Total ICMS-ST', st.total_icms_st, xt.total_icms_st, 0.05);
   checkNum('header', null, 'total_ipi', 'Total IPI', st.total_ipi, xt.total_ipi, 0.05);
   checkNum('header', null, 'total_pis', 'Total PIS', st.total_pis, xt.total_pis, 0.05);
   checkNum('header', null, 'total_cofins', 'Total COFINS', st.total_cofins, xt.total_cofins, 0.05);
-
-  const sqlItems = Array.isArray(sqlSnapshot.items) ? sqlSnapshot.items : [];
-  const xmlItems = Array.isArray(parsedXml.items) ? parsedXml.items : [];
 
   if (sqlItems.length !== xmlItems.length) {
     pushDiff('header', null, 'items_count', 'Quantidade de Itens', String(sqlItems.length), String(xmlItems.length));
@@ -205,7 +215,9 @@ function compareSaleSqlWithXml(sqlSnapshot, parsedXml) {
     const xGross = Number(xIt.total_value || 0);
     checkNum('item', itemNum, 'gross_value', 'Valor Bruto Item (vProd)', sGross, xGross, 0.03);
     checkNum('item', itemNum, 'discount_value', 'Desconto Item (vDesc)', sIt.discount_value, xIt.discount_value, 0.03);
-    checkNum('item', itemNum, 'icms_value', 'ICMS Item', sIt.icms_value, xIt.icms_value, 0.04);
+    if (!isSimplesNoIcmsHighlight) {
+      checkNum('item', itemNum, 'icms_value', 'ICMS Item', sIt.icms_value, xIt.icms_value, 0.04);
+    }
     checkNum('item', itemNum, 'icms_st_value', 'ICMS-ST Item', sIt.icms_st_value, xIt.icms_st_value, 0.04);
     checkNum('item', itemNum, 'ipi_value', 'IPI Item', sIt.ipi_value, xIt.ipi_value, 0.04);
   }
@@ -217,7 +229,9 @@ function compareSaleSqlWithXml(sqlSnapshot, parsedXml) {
     differences,
     summary:
       differences.length === 0
-        ? 'Dados do SQL (EcoCentauro) e XML da NF-e conferidos (100% iguais).'
+        ? isSimplesNoIcmsHighlight && Number(st.total_icms || 0) > 0
+          ? 'Dados do SQL (EcoCentauro) e XML da NF-e conferidos (Simples Nacional sem destaque de ICMS no XML).'
+          : 'Dados do SQL (EcoCentauro) e XML da NF-e conferidos (100% iguais).'
         : `${differences.length} divergência(s) encontrada(s) entre o SQL do ERP e o XML da NF-e.`,
   };
 }
@@ -1425,9 +1439,19 @@ async function revalidateInvoice({ invoiceId, actor, mode = 'auto', notes }) {
       isSummary: isSummaryInvoice(invoice),
     });
 
+    let nextXmlComparison = invoice.xml_comparison || null;
+    if (invoice.sql_snapshot && invoice.raw_xml) {
+      try {
+        const parsedXml = parseNFeXml(invoice.raw_xml);
+        nextXmlComparison = compareSaleSqlWithXml(invoice.sql_snapshot, parsedXml);
+      } catch {
+        // Keep previous xml_comparison if stored XML fails to parse
+      }
+    }
+
     const trimmedNotes = String(notes || '').trim();
-    let divergences = invoice.xml_comparison && invoice.xml_comparison.status === 'divergent'
-      ? [buildSqlXmlDivergence(invoice.xml_comparison), ...evalRes.divergences]
+    let divergences = nextXmlComparison && nextXmlComparison.status === 'divergent'
+      ? [buildSqlXmlDivergence(nextXmlComparison), ...evalRes.divergences]
       : [...evalRes.divergences];
     let nextStatus = invoice.status;
 
@@ -1470,10 +1494,18 @@ async function revalidateInvoice({ invoiceId, actor, mode = 'auto', notes }) {
            divergences = $2::jsonb,
            divergence_count = $3,
            fiscal_notes = $4,
+           xml_comparison = COALESCE($6::jsonb, xml_comparison),
            updated_at = NOW()
        WHERE id = $5
        RETURNING *`,
-      [nextStatus, JSON.stringify(divergences), divergences.length, nextFiscalNotes, invoiceId]
+      [
+        nextStatus,
+        JSON.stringify(divergences),
+        divergences.length,
+        nextFiscalNotes,
+        invoiceId,
+        nextXmlComparison ? JSON.stringify(nextXmlComparison) : null,
+      ]
     );
 
     const historyNote =

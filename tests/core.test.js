@@ -853,3 +853,54 @@ test('SEFAZ decryptCompanyCertificate returns actionable 400 error when CERT_ENC
     (err) => err.statusCode === 400 && /CERT_ENCRYPTION_KEY/.test(err.message) && /Configurar A1/.test(err.message)
   );
 });
+
+test('Sale SQL x XML comparison ignores internal ERP ICMS when XML is Simples Nacional (CSOSN) with zero ICMS', () => {
+  const { compareSaleSqlWithXml } = require('../src/services/invoiceService');
+
+  const sqlSnapshot = {
+    access_key: '15261262552207000126550020000008121643067390',
+    nfe_number: '0000812',
+    series: '2',
+    dest_cnpj: '26535693000100',
+    totals: {
+      total_products: 33246.66,
+      total_discount: 0,
+      total_freight: 0,
+      total_value: 33246.66,
+      total_icms: 6316.87,
+      total_icms_st: 0,
+      total_ipi: 0,
+      total_pis: 0,
+      total_cofins: 0,
+    },
+    items: [
+      { item_number: 1, product_code: '001', ncm: '72142000', cfop: '5102', cst_csosn: '102', quantity: 100, unit_value: 332.4666, total_value: 33246.66, icms_value: 6316.87 },
+    ],
+  };
+
+  const xmlParsed = {
+    access_key: '15261262552207000126550020000008121643067390',
+    nfe_number: '812',
+    series: '2',
+    dest_cnpj: '26535693000100',
+    totals: {
+      total_products: 33246.66,
+      total_discount: 0,
+      total_freight: 0,
+      total_value: 33246.66,
+      total_icms: 0,
+      total_icms_st: 0,
+      total_ipi: 0,
+      total_pis: 0,
+      total_cofins: 0,
+    },
+    items: [
+      { item_number: 1, product_code: '001', ncm: '72142000', cfop: '5102', cst_csosn: '102', quantity: 100, unit_value: 332.4666, total_value: 33246.66, icms_value: 0 },
+    ],
+  };
+
+  const res = compareSaleSqlWithXml(sqlSnapshot, xmlParsed);
+  assert.equal(res.status, 'matched');
+  assert.equal(res.difference_count, 0);
+  assert.match(res.summary, /Simples Nacional/);
+});

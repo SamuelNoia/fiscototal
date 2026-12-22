@@ -7,11 +7,16 @@ Por padrão, `image: ghcr.io/samuelnoia/fiscototal:latest` sempre usa a versão 
 ```yaml
 services:
   app:
-    image: ghcr.io/samuelnoia/fiscototal:1.6.2
+    image: ghcr.io/samuelnoia/fiscototal:1.6.3
 ```
 E execute `docker compose pull && docker compose up -d`.
 
 ---
+
+## [1.6.3] - 2026-12-22
+### Corrigido
+- **Conferência SQL × XML no Simples Nacional**: `compareSaleSqlWithXml` agora reconhece quando o XML autorizado é do Simples Nacional (CSOSN sem destaque de ICMS, `vICMS = 0.00`), evitando falso positivo quando o ERP (ex.: EcoCentauro) grava o ICMS interno calculado na tabela de vendas.
+- **Revalidação de Vendas (`revalidateInvoice`)**: passou a recalcular `xml_comparison` a partir do `sql_snapshot` + `raw_xml` armazenados, permitindo limpar divergências antigas ao clicar em **Revalidar Notas**.
 
 ## [1.6.2] - 2026-12-22
 ### Adicionado & Corrigido
