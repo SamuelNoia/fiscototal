@@ -7,11 +7,15 @@ Por padrão, `image: ghcr.io/samuelnoia/fiscototal:latest` sempre usa a versão 
 ```yaml
 services:
   app:
-    image: ghcr.io/samuelnoia/fiscototal:1.6.0
+    image: ghcr.io/samuelnoia/fiscototal:1.6.1
 ```
 E execute `docker compose pull && docker compose up -d`.
 
 ---
+
+## [1.6.1] - 2026-12-22
+### Corrigido
+- **Mensagem clara para erro de descriptografia do Certificado A1 (SEFAZ)**: extraído o helper `decryptCompanyCertificate` em `src/services/sefazService.js` para capturar falhas de autenticação AES-256-GCM (`Unsupported state or unable to authenticate data`) e retornar erro HTTP 400 orientando sobre divergência de `CERT_ENCRYPTION_KEY` ou reenvio do `.pfx` em **Configurar A1 (.pfx)**.
 
 ## [1.6.0] - 2026-12-17
 ### Adicionado

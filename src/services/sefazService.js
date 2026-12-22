@@ -98,6 +98,26 @@ async function sendSoapRequest({
   });
 }
 
+function decryptCompanyCertificate(company) {
+  try {
+    const pfxBuffer = decryptBuffer(company.cert_pfx_enc);
+    const passphrase = decryptBuffer(company.cert_password_enc).toString('utf8');
+    if (!pfxBuffer) {
+      throw new Error('Certificado A1 vazio ou ausente.');
+    }
+    return { pfxBuffer, passphrase };
+  } catch (err) {
+    throw Object.assign(
+      new Error(
+        `Falha ao descriptografar o Certificado Digital A1 (.pfx) de ${company.razao_social || company.cnpj || 'empresa'}. ` +
+          `A chave CERT_ENCRYPTION_KEY do servidor mudou desde o envio do certificado ou o arquivo foi corrompido. ` +
+          `Reenvie o certificado .pfx e a senha em "Configurar A1 (.pfx)" (ou restaure a CERT_ENCRYPTION_KEY original no Docker).`
+      ),
+      { statusCode: 400, cause: err }
+    );
+  }
+}
+
 async function syncCompanyWithSefaz({ company, actor }) {
   const nsuStart = company.last_nsu || '000000000000000';
 
@@ -116,8 +136,7 @@ async function syncCompanyWithSefaz({ company, actor }) {
     };
   }
 
-  const pfxBuffer = decryptBuffer(company.cert_pfx_enc);
-  const passphrase = decryptBuffer(company.cert_password_enc).toString('utf8');
+  const { pfxBuffer, passphrase } = decryptCompanyCertificate(company);
   const tpAmb = company.sefaz_env === 'producao' ? '1' : '2';
   const cUFAutor = UF_CODE_MAP[(company.uf || 'SP').toUpperCase()] || '35';
   const host = company.sefaz_env === 'producao'
@@ -183,6 +202,7 @@ async function syncCompanyWithSefaz({ company, actor }) {
                 company,
                 parsedNFe,
                 source: 'sefaz',
+                importOrigin: docNsu ? `SEFAZ DistribuicaoDFe (NSU ${docNsu})` : 'SEFAZ DistribuicaoDFe',
                 nsu: docNsu,
                 actor,
               });
@@ -379,6 +399,7 @@ async function simulateCompanyInvoices({ company, mode = 'mixed', actor }) {
       company,
       parsedNFe,
       source: 'simulator',
+      importOrigin: 'Simulador de Homologação',
       actor,
     });
     if (res.created) created.push(res.invoice);
@@ -411,8 +432,7 @@ async function fetchInvoiceByAccessKey({ company, accessKey, actor }) {
     };
   }
 
-  const pfxBuffer = decryptBuffer(company.cert_pfx_enc);
-  const passphrase = decryptBuffer(company.cert_password_enc).toString('utf8');
+  const { pfxBuffer, passphrase } = decryptCompanyCertificate(company);
   const tpAmb = company.sefaz_env === 'producao' ? '1' : '2';
   const cUFAutor = UF_CODE_MAP[(company.uf || 'SP').toUpperCase()] || '35';
   const host = company.sefaz_env === 'producao'
@@ -456,6 +476,7 @@ async function fetchInvoiceByAccessKey({ company, accessKey, actor }) {
           company,
           parsedNFe,
           source: 'sefaz',
+          importOrigin: docNsu ? `SEFAZ Consulta por Chave (NSU ${docNsu})` : 'SEFAZ Consulta por Chave',
           nsu: docNsu || null,
           actor,
         });
@@ -588,8 +609,7 @@ async function manifestCiencia({ company, accessKey, invoiceId, actor }) {
     };
   }
 
-  const pfxBuffer = decryptBuffer(company.cert_pfx_enc);
-  const passphrase = decryptBuffer(company.cert_password_enc).toString('utf8');
+  const { pfxBuffer, passphrase } = decryptCompanyCertificate(company);
   const parsedCert = parsePfxBuffer(pfxBuffer, passphrase);
   if (parsedCert.fallbackPfx || !parsedCert.certPem || !parsedCert.keyPem) {
     throw Object.assign(
@@ -692,6 +712,7 @@ module.exports = {
   syncCompanyWithSefaz,
   fetchInvoiceByAccessKey,
   manifestCiencia,
+  decryptCompanyCertificate,
   buildCienciaEnvEventoXml,
   simulateCompanyInvoices,
   makeAccessKey,

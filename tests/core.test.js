@@ -675,3 +675,181 @@ test('DANFE PDF generator prints real XML customer <dest> on outgoing sales invo
   assert.match(pdfStr, /159513766/);
   assert.match(pdfStr, /FiscoTotal: VENDA CONFERIDA/);
 });
+
+test('Sale SQL x XML comparison matches zero-padded NUMERO_NF, discounts, and CRT/CST and flags real mismatches', () => {
+  const { compareSaleSqlWithXml, buildSqlXmlDivergence } = require('../src/services/invoiceService');
+
+  const sqlSnapshot = {
+    access_key: '15261238380250000177550020000020861623918760',
+    nfe_number: '0002086',
+    series: '2',
+    order_number: '0002805',
+    dest_cnpj: '62955505462454',
+    totals: {
+      total_products: 6192.56,
+      total_discount: 1232.56,
+      total_freight: 0,
+      total_value: 4960.0,
+      total_icms: 942.39,
+      total_icms_st: 0,
+      total_ipi: 0,
+      total_pis: 66.28,
+      total_cofins: 305.34,
+    },
+    items: [
+      {
+        item_number: 1,
+        product_code: '022499',
+        ncm: '73181400',
+        cfop: '5102',
+        cst_csosn: '00',
+        quantity: 300,
+        unit_value: 0.4,
+        total_value: 120,
+        gross_value: 120,
+        discount_value: 23.88,
+        icms_value: 18.26,
+      },
+      {
+        item_number: 2,
+        product_code: '001401',
+        ncm: '72106100',
+        cfop: '5102',
+        cst_csosn: '00',
+        quantity: 120,
+        unit_value: 49,
+        total_value: 5880,
+        gross_value: 5880,
+        discount_value: 1170.35,
+        icms_value: 894.83,
+      },
+      {
+        item_number: 3,
+        product_code: '021471',
+        ncm: '72106100',
+        cfop: '5102',
+        cst_csosn: '00',
+        quantity: 8,
+        unit_value: 24.07,
+        total_value: 192.56,
+        gross_value: 192.56,
+        discount_value: 38.33,
+        icms_value: 29.3,
+      },
+    ],
+  };
+
+  const xmlParsed = {
+    access_key: '15261238380250000177550020000020861623918760',
+    nfe_number: '2086',
+    series: '2',
+    dest_cnpj: '62955505462454',
+    totals: {
+      total_products: 6192.56,
+      total_discount: 1232.56,
+      total_freight: 0,
+      total_value: 4960.0,
+      total_icms: 942.39,
+      total_icms_st: 0,
+      total_ipi: 0,
+      total_pis: 66.28,
+      total_cofins: 305.34,
+    },
+    items: [
+      { item_number: 1, product_code: '022499', ncm: '73181400', cfop: '5102', cst_csosn: '00', quantity: 300, unit_value: 0.4, total_value: 120, discount_value: 23.88, icms_value: 18.26 },
+      { item_number: 2, product_code: '001401', ncm: '72106100', cfop: '5102', cst_csosn: '00', quantity: 120, unit_value: 49, total_value: 5880, discount_value: 1170.35, icms_value: 894.83 },
+      { item_number: 3, product_code: '021471', ncm: '72106100', cfop: '5102', cst_csosn: '00', quantity: 8, unit_value: 24.07, total_value: 192.56, discount_value: 38.33, icms_value: 29.3 },
+    ],
+  };
+
+  const matched = compareSaleSqlWithXml(sqlSnapshot, xmlParsed);
+  assert.equal(matched.status, 'matched');
+  assert.equal(matched.difference_count, 0);
+
+  const divergentXml = {
+    ...xmlParsed,
+    totals: { ...xmlParsed.totals, total_value: 5100.0 },
+    items: [
+      { ...xmlParsed.items[0], cfop: '5405' },
+      xmlParsed.items[1],
+      xmlParsed.items[2],
+    ],
+  };
+  const mismatch = compareSaleSqlWithXml(sqlSnapshot, divergentXml);
+  assert.equal(mismatch.status, 'divergent');
+  assert.equal(mismatch.difference_count, 2);
+  const divRule = buildSqlXmlDivergence(mismatch);
+  assert.equal(divRule.rule_type, 'sql_xml_mismatch');
+  assert.match(divRule.message, /Valor Total NF/);
+  assert.match(divRule.message, /CFOP/);
+});
+
+test('PDF access key extractor and Agent collectPdfFolder detect 44-digit NF-e keys from filenames, sibling XMLs, and PDF streams', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const zlib = require('zlib');
+  const { extractAccessKeyFromPdfBuffer, hasValidNfeMod11 } = require('../src/services/invoiceService');
+  const { LocalQueueStore } = require('../agent/src/localStore');
+  const { collectPdfFolder } = require('../agent/src/adapters/erpAdapter');
+
+  const validKey = '15261238380250000177550020000020861623918760';
+  assert.equal(hasValidNfeMod11(validKey), true);
+
+  const groupedKey = validKey.match(/.{1,4}/g).join(' ');
+  const compressed = zlib.deflateSync(Buffer.from(`BT (CHAVE DE ACESSO ${groupedKey}) Tj ET`, 'latin1'));
+  const fakePdf = Buffer.concat([
+    Buffer.from(`%PDF-1.4\n1 0 obj\n<< /Length ${compressed.length} /Filter /FlateDecode >>\nstream\n`, 'latin1'),
+    compressed,
+    Buffer.from('\nendstream\nendobj\n%%EOF', 'latin1'),
+  ]);
+
+  assert.equal(extractAccessKeyFromPdfBuffer(fakePdf, 'DANFE_0002086.pdf'), validKey);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fiscototal-pdf-nested-'));
+  const serieDir = path.join(tmpRoot, '2026', '12', 'Serie_002');
+  fs.mkdirSync(serieDir, { recursive: true });
+  fs.writeFileSync(path.join(serieDir, 'DANFE_2086.xml'), `<nfeProc><protNFe><infProt><chNFe>${validKey}</chNFe></infProt></protNFe></nfeProc>`, 'utf8');
+  fs.writeFileSync(path.join(serieDir, 'DANFE_2086.pdf'), fakePdf);
+
+  const store = new LocalQueueStore(path.join(tmpRoot, 'queue.db'));
+  const cfg = { xmlFolder: { enabled: true, path: tmpRoot, maxPerCycle: 10 } };
+
+  assert.equal(collectPdfFolder(cfg, store), 1);
+  assert.equal(collectPdfFolder(cfg, store), 0);
+  const batch = store.getPendingBatch(10);
+  assert.equal(batch.length, 1);
+  assert.equal(batch[0].payload_type, 'pdf');
+  assert.equal(batch[0].payload.access_key, validKey);
+
+  if (store.db) store.db.close();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+test('SEFAZ decryptCompanyCertificate returns actionable 400 error when CERT_ENCRYPTION_KEY mismatches', () => {
+  const { encryptBuffer } = require('../src/utils/crypto');
+  const { decryptCompanyCertificate } = require('../src/services/sefazService');
+
+  const validEnc = encryptBuffer(Buffer.from('dummy-pfx-content', 'utf8'));
+  const validPwd = encryptBuffer(Buffer.from('secret123', 'utf8'));
+  const ok = decryptCompanyCertificate({
+    razao_social: 'EMPRESA TESTE',
+    cert_pfx_enc: validEnc,
+    cert_password_enc: validPwd,
+  });
+  assert.equal(ok.pfxBuffer.toString('utf8'), 'dummy-pfx-content');
+  assert.equal(ok.passphrase, 'secret123');
+
+  // Tamper with auth tag / key mismatch
+  const tampered = Buffer.from(validEnc, 'base64');
+  tampered[15] ^= 0xff;
+  assert.throws(
+    () =>
+      decryptCompanyCertificate({
+        razao_social: 'EMPRESA TESTE',
+        cert_pfx_enc: tampered.toString('base64'),
+        cert_password_enc: validPwd,
+      }),
+    (err) => err.statusCode === 400 && /CERT_ENCRYPTION_KEY/.test(err.message) && /Configurar A1/.test(err.message)
+  );
+});
