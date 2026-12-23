@@ -265,6 +265,15 @@ function describeImportOrigin({ source, importOrigin, nsu }) {
   return 'Upload Manual (XML/PDF)';
 }
 
+function doesNFeBelongToCompany(parsedNFe, companyCnpj) {
+  const cleanComp = cleanDigits(companyCnpj);
+  if (!cleanComp || !parsedNFe) return true;
+  const emitCnpj = cleanDigits(parsedNFe.supplier_cnpj);
+  const destCnpj = cleanDigits(parsedNFe.dest_cnpj);
+  if (!emitCnpj && !destCnpj) return true;
+  return emitCnpj === cleanComp || destCnpj === cleanComp;
+}
+
 function resolveOperationType(parsedNFe, companyCnpj) {
   const cleanComp = cleanDigits(companyCnpj);
   const emitCnpj = cleanDigits(parsedNFe.supplier_cnpj);
@@ -1783,8 +1792,58 @@ async function bulkUpdateInvoiceStatus({ companyIds, actor, filters = {}, target
   });
 }
 
+async function cleanupMismatchedInvoices({ companyId, actor }) {
+  return withTransaction(async (client) => {
+    const compRes = await client.query('SELECT id, cnpj, razao_social FROM companies WHERE id = $1', [companyId]);
+    if (compRes.rows.length === 0) {
+      throw Object.assign(new Error('Empresa não encontrada.'), { statusCode: 404 });
+    }
+    const company = compRes.rows[0];
+    const cleanComp = cleanDigits(company.cnpj);
+    if (!cleanComp) {
+      throw Object.assign(new Error('CNPJ da empresa inválido.'), { statusCode: 400 });
+    }
+
+    const delRes = await client.query(
+      `DELETE FROM invoices
+       WHERE company_id = $1
+         AND LENGTH(REGEXP_REPLACE(COALESCE(supplier_cnpj, ''), '\\D', '', 'g')) = 14
+         AND REGEXP_REPLACE(COALESCE(supplier_cnpj, ''), '\\D', '', 'g') <> $2
+         AND REGEXP_REPLACE(COALESCE(NULLIF(current_data->>'dest_cnpj', ''), NULLIF(original_snapshot->>'dest_cnpj', ''), ''), '\\D', '', 'g') <> $2
+       RETURNING id, nfe_number, access_key, supplier_cnpj, supplier_name`,
+      [companyId, cleanComp]
+    );
+
+    await logInvoiceAction(client, {
+      companyId,
+      actorId: actor ? actor.id : null,
+      actorName: actor ? actor.name : 'Sistema',
+      actorRole: actor ? actor.role : 'system',
+      action: 'CLEANUP_MISMATCHED_CNPJ',
+      details: {
+        company_cnpj: cleanComp,
+        deleted_count: delRes.rows.length,
+        sample_keys: delRes.rows.slice(0, 10).map((r) => r.access_key),
+      },
+    });
+
+    return {
+      deleted_count: delRes.rows.length,
+      deleted_invoices: delRes.rows.map((r) => ({
+        id: r.id,
+        nfe_number: r.nfe_number,
+        access_key: r.access_key,
+        supplier_cnpj: r.supplier_cnpj,
+        supplier_name: r.supplier_name,
+      })),
+    };
+  });
+}
+
 module.exports = {
   ingestParsedNFe,
+  doesNFeBelongToCompany,
+  cleanupMismatchedInvoices,
   attachPdfToInvoice,
   compareSaleSqlWithXml,
   buildSqlXmlDivergence,

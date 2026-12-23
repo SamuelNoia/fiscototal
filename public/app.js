@@ -2411,6 +2411,7 @@ async function renderCompaniesView() {
                       <button class="btn btn-outline btn-sm" data-sync-key="${c.id}" data-cname="${esc(c.razao_social)}">Buscar por Chave</button>
                       <button class="btn btn-warning btn-sm" data-ncm-catalog="${c.id}">Matriz NCM/ClassTrib/ST</button>
                       <button class="btn btn-outline btn-sm" data-edit-company="${c.id}">Editar</button>
+                      <button class="btn btn-outline btn-sm" style="color:#b91c1c;border-color:#fca5a5" data-cleanup-cnpj="${c.id}" data-cname="${esc(c.razao_social)}" title="Remove notas importadas por engano cujo Emitente e Destinatário são de outro CNPJ">Limpar Outro CNPJ</button>
                     </div>
                   </td>
                 </tr>
@@ -2605,6 +2606,23 @@ async function renderCompaniesView() {
           toast(err.message, 'error');
         }
       });
+    });
+  });
+
+  main.querySelectorAll('[data-cleanup-cnpj]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const cid = Number(b.dataset.cleanupCnpj);
+      const cname = b.dataset.cname || 'esta empresa';
+      const ok = window.confirm(
+        `Remover de "${cname}" apenas as notas em que nem o Emitente nem o Destinatário correspondem ao CNPJ dela?\n\nIsso limpa notas de outras empresas importadas por pasta/SQL compartilhado.`
+      );
+      if (!ok) return;
+      try {
+        const res = await api(`/api/companies/${cid}/cleanup-mismatched-invoices`, { method: 'POST', body: '{}' });
+        toast(`${res.deleted_count} nota(s) de outro CNPJ removida(s) de ${cname}.`, res.deleted_count > 0 ? 'success' : 'info');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
     });
   });
 

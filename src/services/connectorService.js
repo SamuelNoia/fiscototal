@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const { query, withTransaction } = require('../db/pool');
 const { parseNFeXml } = require('../utils/xmlParser');
 const { cleanDigits, encryptBuffer, decryptBuffer } = require('../utils/crypto');
-const { ingestParsedNFe, attachPdfToInvoice } = require('./invoiceService');
+const { ingestParsedNFe, attachPdfToInvoice, doesNFeBelongToCompany } = require('./invoiceService');
 
 const LATEST_AGENT_VERSION = process.env.LATEST_AGENT_VERSION || '1.1.0';
 const AGENT_DOWNLOAD_URL =
@@ -364,12 +364,24 @@ async function ingestConnectorInvoices({ connector, company, xmls = [], pdfs = [
   const actor = { id: null, name: `Conector: ${connector.name}`, role: 'system' };
   const originLabel = `Agente Local (${connector.name})`;
   const results = [];
+  const skippedMismatch = [];
 
   for (const xmlEntry of xmls) {
     try {
       const xmlText = typeof xmlEntry === 'string' ? xmlEntry : xmlEntry.xml;
       const xmlFilename = typeof xmlEntry === 'object' && xmlEntry ? xmlEntry.fileName || null : null;
       const parsed = parseNFeXml(xmlText);
+      if (!doesNFeBelongToCompany(parsed, company.cnpj)) {
+        skippedMismatch.push({
+          nfe_number: parsed.nfe_number,
+          access_key: parsed.access_key,
+          emit_cnpj: parsed.supplier_cnpj,
+          dest_cnpj: parsed.dest_cnpj || '',
+          fileName: xmlFilename,
+        });
+        results.push({ ok: true, kind: 'xml', skipped: true, reason: 'cnpj_mismatch', access_key: parsed.access_key });
+        continue;
+      }
       const r = await ingestParsedNFe({
         company,
         parsedNFe: parsed,
@@ -387,6 +399,16 @@ async function ingestConnectorInvoices({ connector, company, xmls = [], pdfs = [
   for (const inv of invoices) {
     try {
       const parsed = inv.raw_xml ? parseNFeXml(inv.raw_xml) : normalizePreTreatedInvoice(inv, company);
+      if (!doesNFeBelongToCompany(parsed, company.cnpj)) {
+        skippedMismatch.push({
+          nfe_number: parsed.nfe_number,
+          access_key: parsed.access_key,
+          emit_cnpj: parsed.supplier_cnpj,
+          dest_cnpj: parsed.dest_cnpj || '',
+        });
+        results.push({ ok: true, kind: 'invoice', skipped: true, reason: 'cnpj_mismatch', access_key: parsed.access_key });
+        continue;
+      }
       const r = await ingestParsedNFe({
         company,
         parsedNFe: parsed,
@@ -422,24 +444,36 @@ async function ingestConnectorInvoices({ connector, company, xmls = [], pdfs = [
     }
   }
 
-  const createdCount = results.filter((r) => r.ok && (r.created || r.upgraded || r.attached || r.queued_pending)).length;
+  const createdCount = results.filter((r) => r.ok && !r.skipped && (r.created || r.upgraded || r.attached || r.queued_pending)).length;
   const dupCount = results.filter((r) => r.ok && r.duplicate).length;
+  const skippedCount = skippedMismatch.length;
   const errCount = results.filter((r) => !r.ok).length;
 
   await query('UPDATE company_connectors SET last_sync_at = NOW(), last_heartbeat_at = NOW(), updated_at = NOW() WHERE id = $1', [
     connector.id,
   ]);
 
+  if (skippedCount > 0) {
+    await writeConnectorLog({
+      connectorId: connector.id,
+      companyId: company.id,
+      level: 'warning',
+      eventType: 'CNPJ_MISMATCH_SKIPPED',
+      message: `${skippedCount} documento(s) ignorado(s) porque Emitente e Destinatário não pertencem ao CNPJ ${company.cnpj}. Verifique xml_path / filtro EMPRESA no SQL.`,
+      details: { skippedCount, sample: skippedMismatch.slice(0, 5) },
+    });
+  }
+
   await writeConnectorLog({
     connectorId: connector.id,
     companyId: company.id,
     level: errCount > 0 ? 'warning' : 'info',
     eventType: 'INVOICES_SYNCED',
-    message: `Sincronização de NF-es/PDFs: ${createdCount} processada(s)/anexada(s), ${dupCount} já existente(s), ${errCount} erro(s).`,
-    details: { createdCount, dupCount, errCount, xmlCount: xmls.length, pdfCount: pdfs.length },
+    message: `Sincronização de NF-es/PDFs: ${createdCount} processada(s)/anexada(s), ${dupCount} já existente(s), ${skippedCount} ignorada(s) (CNPJ diferente), ${errCount} erro(s).`,
+    details: { createdCount, dupCount, skippedCount, errCount, xmlCount: xmls.length, pdfCount: pdfs.length },
   });
 
-  return { results, createdCount, dupCount, errCount };
+  return { results, createdCount, dupCount, skippedCount, errCount };
 }
 
 async function upsertErpProducts({ connector, company, products = [] }) {

@@ -20,6 +20,7 @@ const { parsePfxBuffer } = require('../utils/pfxHelper');
 const { generateDanfePdf, generateAiReportPdf } = require('../utils/pdfGenerator');
 const {
   ingestParsedNFe,
+  cleanupMismatchedInvoices,
   attachPdfToInvoice,
   applyFiscalUpdate,
   revalidateInvoice,
@@ -645,6 +646,18 @@ async function handleApi(req, res) {
       );
       await writeSystemAudit(user, 'COMPANY_UPDATED', 'company', companyId, { uf: upd.rows[0].uf });
       return sendJson(res, 200, { company: sanitizeCompany(upd.rows[0]) });
+    }
+
+    const cleanupMismatchedMatch = pathname.match(/^\/api\/companies\/(\d+)\/cleanup-mismatched-invoices$/);
+    if (cleanupMismatchedMatch && method === 'POST') {
+      requireRole(user, ['admin', 'accountant']);
+      const companyId = Number(cleanupMismatchedMatch[1]);
+      await resolveScopedCompanyIds(user, companyId);
+      const result = await cleanupMismatchedInvoices({ companyId, actor: user });
+      await writeSystemAudit(user, 'COMPANY_CLEANUP_MISMATCHED_CNPJ', 'company', companyId, {
+        deleted_count: result.deleted_count,
+      });
+      return sendJson(res, 200, { ok: true, ...result });
     }
 
     // ==================== COMPANY NCM / CLASSTRIB / ST CATALOG ====================

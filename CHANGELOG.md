@@ -7,11 +7,16 @@ Por padrão, `image: ghcr.io/samuelnoia/fiscototal:latest` sempre usa a versão 
 ```yaml
 services:
   app:
-    image: ghcr.io/samuelnoia/fiscototal:1.6.3
+    image: ghcr.io/samuelnoia/fiscototal:1.6.4
 ```
 E execute `docker compose pull && docker compose up -d`.
 
 ---
+
+## [1.6.4] - 2026-12-23
+### Adicionado & Corrigido
+- **Bloqueio de CNPJ de outra empresa no Conector**: `ingestConnectorInvoices` agora valida `doesNFeBelongToCompany(parsed, company.cnpj)` antes de gravar qualquer XML/nota enviada pelo agente local; documentos em que nem Emitente nem Destinatário pertencem à empresa são ignorados com aviso `CNPJ_MISMATCH_SKIPPED` nos logs do conector.
+- **Limpeza de Notas de Outro CNPJ**: adicionado o endpoint `POST /api/companies/:id/cleanup-mismatched-invoices` e o botão **Limpar Outro CNPJ** em **Empresas & SEFAZ** para remover notas importadas por engano de pastas/SQL compartilhados.
 
 ## [1.6.3] - 2026-12-22
 ### Corrigido

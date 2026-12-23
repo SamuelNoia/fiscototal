@@ -904,3 +904,24 @@ test('Sale SQL x XML comparison ignores internal ERP ICMS when XML is Simples Na
   assert.equal(res.difference_count, 0);
   assert.match(res.summary, /Simples Nacional/);
 });
+
+test('doesNFeBelongToCompany rejects XMLs where neither emitter nor recipient matches company CNPJ', () => {
+  const { doesNFeBelongToCompany } = require('../src/services/invoiceService');
+
+  const segtecCnpj = '25.163.870/0001-02';
+  // GM -> CMAC (neither is SEGTEC)
+  assert.equal(
+    doesNFeBelongToCompany({ supplier_cnpj: '26535693000100', dest_cnpj: '66168930000167' }, segtecCnpj),
+    false
+  );
+  // SEGTEC is emitter (Venda)
+  assert.equal(
+    doesNFeBelongToCompany({ supplier_cnpj: '25163870000102', dest_cnpj: '66168930000167' }, segtecCnpj),
+    true
+  );
+  // SEGTEC is recipient (Compra)
+  assert.equal(
+    doesNFeBelongToCompany({ supplier_cnpj: '26535693000100', dest_cnpj: '25163870000102' }, segtecCnpj),
+    true
+  );
+});
